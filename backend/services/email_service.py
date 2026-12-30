@@ -3,7 +3,7 @@ import email
 from email.message import Message
 from html.parser import HTMLParser
 from email.header import decode_header
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 import imaplib
 import json
 import os
@@ -90,12 +90,20 @@ _QUOTE_FROM = re.compile(r"^(?:from|发件人|寄件者|发信人)\s*[:：]", re
 _QUOTE_META = re.compile(r"^(?:to|sent|date|cc|subject|收件人|抄送|发送时间|日期|主题|主旨|寄件日期)\s*[:：]", re.I)
 
 
-def _split_reply(text: str, account: dict[str, Any] | None = None) -> dict[str, Any]:
+def _split_reply(
+    text: str, account: dict[str, Any] | None = None, recipients: list[str] | None = None,
+) -> dict[str, Any]:
     """Keep the current reply separate from attributed and nested quoted messages."""
     lines = text.splitlines()
     own_addresses = {
         address.strip().casefold() for address in ((account or {}).get("email"), (account or {}).get("username"))
         if address and "@" in address
+    }
+    # Some THU replies quote only a display name. Match it only to a To/Cc
+    # recipient whose address actually belongs to this mailbox.
+    names = {
+        name.strip().casefold() for name, address in getaddresses(recipients or [])
+        if name and address.casefold() in own_addresses
     }
     parts = []
     body: list[str] = []
@@ -106,7 +114,9 @@ def _split_reply(text: str, account: dict[str, Any] | None = None) -> dict[str, 
         if not body:
             return
         addresses = {a.casefold() for a in re.findall(r"[\w.+%-]+@[\w.-]+\.[a-zA-Z]{2,}", header)}
-        parts.append({"body": "\n".join(body), "header": header, "from_me": bool(own_addresses & addresses)})
+        author = _QUOTE_FROM.sub("", header).strip(' "').casefold()
+        from_me = bool(own_addresses & addresses) if addresses else author in names
+        parts.append({"body": "\n".join(body), "header": header, "from_me": from_me})
         body.clear()
 
     reply = ""
@@ -426,7 +436,7 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
     return {"synced_new": new_count, "accounts_checked": len(accounts), "errors": errors}
 
 
-def _read_preview(account: dict[str, Any], uid: str) -> str:
+def _read_preview(account: dict[str, Any], uid: str) -> dict[str, Any]:
     with imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15) as mail:
         mail.login(account["username"], account["password"])
         if mail.select("INBOX", readonly=True)[0] != "OK":
@@ -435,8 +445,10 @@ def _read_preview(account: dict[str, Any], uid: str) -> str:
         if status == "OK":
             for part in data or []:
                 if isinstance(part, tuple) and isinstance(part[1], bytes):
-                    return _extract_snippet(email.message_from_bytes(part[1]), limit=12000)
-    return ""
+                    msg = email.message_from_bytes(part[1])
+                    recipients = [_decode_mime(value) for field in ("To", "Cc") for value in msg.get_all(field, [])]
+                    return _split_reply(_extract_snippet(msg, limit=12000), account, recipients)
+    return {"body": "", "quoted": []}
 
 
 async def get_email_preview(uid_key: str) -> dict[str, Any]:
@@ -450,11 +462,10 @@ async def get_email_preview(uid_key: str) -> dict[str, Any]:
         return {"body": "", "error": "This message is no longer in the Inbox."}
     uid = uid_key.rsplit("::", 1)[-1]
     try:
-        body = await asyncio.to_thread(_read_preview, dict(row), uid)
+        preview = await asyncio.to_thread(_read_preview, dict(row), uid)
     except (OSError, imaplib.IMAP4.error, RuntimeError, ValueError):
         return {"body": _preview_text(row["snippet"] or ""), "quoted": [], "error": "Could not load the latest preview."}
-    preview = _split_reply(body, dict(row))
-    if body:
+    if preview["body"] or preview["quoted"]:
         with get_db() as conn:
             conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?",
                          (" ".join(preview["body"].split())[:500], uid_key))

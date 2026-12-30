@@ -43,6 +43,14 @@ class MailTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(anonymous["quoted"][0]["from_me"])
         self.assertEqual(email_service._split_reply("Plain message.")["quoted"], [])
 
+    def test_name_only_quote_must_match_mailbox_recipient(self):
+        account = {"email": "student@thu.example"}
+        recipients = ['"王同学" <student@thu.example>', 'Lee <other@thu.example>']
+        for author, own in (("王同学", True), ("Lee", False), ("王同学 <other@thu.example>", False)):
+            text = f"可以。\n-----原始邮件-----\n发件人： {author}\n主题：预约\n请问什么时候方便？"
+            result = email_service._split_reply(text, account, recipients)
+            self.assertEqual(result["quoted"][0]["from_me"], own)
+
     def test_html_preview_and_legacy_css(self):
         message = EmailMessage()
         message.set_content("""
