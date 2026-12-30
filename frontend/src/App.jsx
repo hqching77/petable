@@ -37,6 +37,42 @@ const COURSE_PALETTE = [
   { color: '#a78bfa', bg: 'rgba(167, 139, 250, 0.12)' },
 ];
 
+function renderInlineMd(text) {
+  const parts = String(text || '').split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return <strong key={i}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return (
+        <code key={i} style={{ background: 'rgba(255,255,255,0.08)', padding: '1px 5px', borderRadius: 5, fontSize: '0.84em' }}>
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={i}>{part}</React.Fragment>;
+  });
+}
+
+function renderMarkdown(text) {
+  return String(text || '')
+    .split('\n')
+    .map((line, idx) => {
+      const h = line.match(/^#{1,3}\s+(.*)$/);
+      if (h) {
+        return <div key={idx} style={{ fontWeight: 700, marginTop: idx ? 8 : 0, marginBottom: 4 }}>{renderInlineMd(h[1])}</div>;
+      }
+      const b = line.match(/^\s*[-*]\s+(.*)$/);
+      if (b) {
+        return <div key={idx} style={{ paddingLeft: 12 }}>• {renderInlineMd(b[1])}</div>;
+      }
+      if (!line.trim()) {
+        return <div key={idx} style={{ height: 6 }} />;
+      }
+      return <div key={idx}>{renderInlineMd(line)}</div>;
+    });
+}
+
 function formatCourseDayDate(dateStr) {
   let d = new Date();
   if (dateStr) {
@@ -2204,7 +2240,7 @@ function SessionModal({ session, onClose }) {
         </div>
 
         <div className="item-meta" style={{ marginBottom: 6 }}>Latest AI Reply:</div>
-        <div className="reply-box">{session.full_reply || session.summary || session.last_message || 'No reply yet.'}</div>
+        <div className="reply-box">{renderMarkdown(session.full_reply || session.summary || session.last_message || 'No reply yet.')}</div>
 
         <form className="inline-form" onSubmit={handleSend}>
           <button
