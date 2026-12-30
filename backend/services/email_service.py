@@ -226,6 +226,13 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                 if row["uid_key"] not in inbox_uid_keys:
                     conn.execute("DELETE FROM email_cache WHERE uid_key = ?", (row["uid_key"],))
                     existing_keys.discard(row["uid_key"])
+            # Clear any stale recommended_folder that does not exist in the user's real IMAP folders
+            if folders:
+                placeholders = ",".join("?" for _ in folders)
+                conn.execute(
+                    f"UPDATE email_cache SET recommended_folder = NULL WHERE account_email = ? AND recommended_folder IS NOT NULL AND recommended_folder NOT IN ({placeholders})",
+                    (acc["email"], *folders),
+                )
 
         for item in raw_items:
             if item["uid_key"] in existing_keys:

@@ -1426,7 +1426,9 @@ export default function App() {
                           Mark Read
                         </button>
                       )}
-                      {em.recommended_folder && em.recommended_folder !== (em.folder || 'INBOX') && (
+                      {em.recommended_folder &&
+                        (emailFolders[em.account_email] || []).includes(em.recommended_folder) &&
+                        em.recommended_folder !== (em.folder || 'INBOX') && (
                         <button
                           className="btn btn-primary"
                           style={{ padding: '4px 9px', fontSize: '0.75rem' }}
@@ -1917,7 +1919,8 @@ export default function App() {
             )}
             <div className="reply-box">{selectedEmail.snippet || 'No message body cached.'}</div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              {selectedEmail.recommended_folder && (
+              {selectedEmail.recommended_folder &&
+                (emailFolders[selectedEmail.account_email] || []).includes(selectedEmail.recommended_folder) && (
                 <button
                   className="btn btn-primary"
                   disabled={emailActionBusy === selectedEmail.uid_key}
