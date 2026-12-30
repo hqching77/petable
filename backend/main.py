@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +17,7 @@ from db import get_db, init_db  # noqa: E402
 from services.ai_status_service import get_ai_status, update_remote_ai_status  # noqa: E402
 from services.email_service import get_cached_emails, sync_emails, test_imap_connection  # noqa: E402
 from services.llm import parse_voice_command  # noqa: E402
-from services.xuetang_service import get_today_courses, get_xuetang_overview  # noqa: E402
+from services.xuetang_service import get_notice_detail, get_today_courses, get_xuetang_overview  # noqa: E402
 
 
 @asynccontextmanager
@@ -48,6 +50,24 @@ class TodoUpdate(BaseModel):
     done: bool | None = None
     due_date: str | None = None
     priority: str | None = None
+    archived: bool | None = None
+    deleted: bool | None = None
+
+
+class TodoReorder(BaseModel):
+    ordered_ids: list[int]
+
+
+class HomeworkReorder(BaseModel):
+    ordered_ids: list[str]
+
+
+class HomeworkStateUpdate(BaseModel):
+    status: str  # 'active' | 'done' | 'archived' | 'deleted'
+
+
+class NoticeReadUpdate(BaseModel):
+    read: bool = True
 
 
 class CalendarEventCreate(BaseModel):
@@ -107,7 +127,7 @@ def health():
 def list_todos():
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT * FROM todos ORDER BY done ASC, due_date IS NULL, due_date ASC, id DESC"
+            "SELECT * FROM todos ORDER BY deleted ASC, archived ASC, done ASC, sort_order ASC, id ASC"
         ).fetchall()
         return {"todos": [dict(r) for r in rows]}
 
@@ -115,12 +135,29 @@ def list_todos():
 @app.post("/api/todos")
 def create_todo(body: TodoCreate):
     with get_db() as conn:
+        next_order = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM todos"
+        ).fetchone()[0]
         cur = conn.execute(
-            "INSERT INTO todos (title, due_date, priority, source) VALUES (?, ?, ?, ?)",
-            (body.title.strip(), body.due_date, body.priority, body.source),
+            "INSERT INTO todos (title, due_date, priority, source, sort_order) VALUES (?, ?, ?, ?, ?)",
+            (body.title.strip(), body.due_date, body.priority, body.source, next_order),
         )
         row = conn.execute("SELECT * FROM todos WHERE id = ?", (cur.lastrowid,)).fetchone()
         return {"todo": dict(row)}
+
+
+@app.put("/api/todos/reorder")
+def reorder_todos(body: TodoReorder):
+    with get_db() as conn:
+        for idx, todo_id in enumerate(body.ordered_ids, start=1):
+            conn.execute(
+                "UPDATE todos SET sort_order = ? WHERE id = ?",
+                (idx, todo_id),
+            )
+        rows = conn.execute(
+            "SELECT * FROM todos ORDER BY deleted ASC, archived ASC, done ASC, sort_order ASC, id ASC"
+        ).fetchall()
+        return {"todos": [dict(r) for r in rows]}
 
 
 @app.patch("/api/todos/{todo_id}")
@@ -133,18 +170,23 @@ def update_todo(todo_id: int, body: TodoUpdate):
         done = int(body.done) if body.done is not None else existing["done"]
         due_date = body.due_date if body.due_date is not None else existing["due_date"]
         priority = body.priority if body.priority is not None else existing["priority"]
+        archived = int(body.archived) if body.archived is not None else existing["archived"]
+        deleted = int(body.deleted) if body.deleted is not None else existing["deleted"]
         conn.execute(
-            "UPDATE todos SET title = ?, done = ?, due_date = ?, priority = ? WHERE id = ?",
-            (title, done, due_date, priority, todo_id),
+            "UPDATE todos SET title = ?, done = ?, due_date = ?, priority = ?, archived = ?, deleted = ? WHERE id = ?",
+            (title, done, due_date, priority, archived, deleted, todo_id),
         )
         row = conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
         return {"todo": dict(row)}
 
 
 @app.delete("/api/todos/{todo_id}")
-def delete_todo(todo_id: int):
+def delete_todo(todo_id: int, permanent: bool = False):
     with get_db() as conn:
-        conn.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
+        if permanent:
+            conn.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
+        else:
+            conn.execute("UPDATE todos SET deleted = 1, archived = 0 WHERE id = ?", (todo_id,))
     return {"ok": True}
 
 
@@ -230,17 +272,96 @@ def update_custom_homework(hw_id: int, body: CustomHomeworkUpdate):
 
 
 @app.delete("/api/xuetang/homeworks/custom/{hw_id}")
-def delete_custom_homework(hw_id: int):
+def delete_custom_homework(hw_id: int, permanent: bool = False):
     with get_db() as conn:
-        conn.execute("DELETE FROM custom_homeworks WHERE id = ?", (hw_id,))
+        cid = f"custom:{hw_id}"
+        if permanent:
+            conn.execute("DELETE FROM custom_homeworks WHERE id = ?", (hw_id,))
+            conn.execute("DELETE FROM homework_state WHERE hw_id = ?", (cid,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO homework_state (hw_id, sort_order, status, updated_at)
+                VALUES (?, 0, 'deleted', datetime('now', 'localtime'))
+                ON CONFLICT(hw_id) DO UPDATE SET status = 'deleted', updated_at = datetime('now', 'localtime')
+                """,
+                (cid,),
+            )
     return {"ok": True}
+
+
+@app.put("/api/xuetang/homeworks/reorder")
+def reorder_homeworks(body: HomeworkReorder):
+    with get_db() as conn:
+        for idx, hw_id in enumerate(body.ordered_ids, start=1):
+            conn.execute(
+                """
+                INSERT INTO homework_state (hw_id, sort_order, status, updated_at)
+                VALUES (?, ?, 'active', datetime('now', 'localtime'))
+                ON CONFLICT(hw_id) DO UPDATE SET sort_order = excluded.sort_order, updated_at = datetime('now', 'localtime')
+                """,
+                (hw_id, idx),
+            )
+    return {"ok": True}
+
+
+@app.patch("/api/xuetang/homeworks/state/{hw_id:path}")
+def set_homework_state(hw_id: str, body: HomeworkStateUpdate):
+    if body.status not in ("active", "done", "archived", "deleted"):
+        raise HTTPException(status_code=400, detail="Invalid status")
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO homework_state (hw_id, sort_order, status, updated_at)
+            VALUES (?, 0, ?, datetime('now', 'localtime'))
+            ON CONFLICT(hw_id) DO UPDATE SET status = excluded.status, updated_at = datetime('now', 'localtime')
+            """,
+            (hw_id, body.status),
+        )
+        if hw_id.startswith("custom:"):
+            try:
+                cid = int(hw_id.split(":", 1)[1])
+                conn.execute(
+                    "UPDATE custom_homeworks SET done = ? WHERE id = ?",
+                    (1 if body.status == "done" else 0, cid),
+                )
+            except ValueError:
+                pass
+    return {"ok": True, "hw_id": hw_id, "status": body.status}
 
 
 @app.post("/api/xuetang/homeworks/dismiss/{hw_id:path}")
 def dismiss_synced_homework(hw_id: str):
     with get_db() as conn:
         conn.execute("INSERT OR IGNORE INTO dismissed_homeworks (hw_id) VALUES (?)", (hw_id,))
+        conn.execute(
+            """
+            INSERT INTO homework_state (hw_id, sort_order, status, updated_at)
+            VALUES (?, 0, 'deleted', datetime('now', 'localtime'))
+            ON CONFLICT(hw_id) DO UPDATE SET status = 'deleted', updated_at = datetime('now', 'localtime')
+            """,
+            (hw_id,),
+        )
     return {"ok": True}
+
+
+@app.post("/api/xuetang/notices/read/{notice_id:path}")
+def set_notice_read(notice_id: str, body: NoticeReadUpdate):
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO notice_state (notice_id, is_read, updated_at)
+            VALUES (?, ?, datetime('now', 'localtime'))
+            ON CONFLICT(notice_id) DO UPDATE SET is_read = excluded.is_read, updated_at = datetime('now', 'localtime')
+            """,
+            (notice_id, 1 if body.read else 0),
+        )
+    return {"ok": True, "notice_id": notice_id, "read": body.read}
+
+
+@app.get("/api/xuetang/notices/detail/{notice_id:path}")
+async def xuetang_notice_detail(notice_id: str, course: str | None = None):
+    return await get_notice_detail(notice_id, course)
 
 
 # --- Email (IMAP + Ad Filter) ---
@@ -348,6 +469,14 @@ def list_ai_replies(session_id: str | None = None):
         return {"replies": [dict(r) for r in rows]}
 
 
+@app.get("/api/ai-status/reporter.py")
+def download_ai_reporter():
+    script_path = Path(__file__).parent.parent / "scripts" / "report_ai_status.py"
+    if not script_path.is_file():
+        raise HTTPException(status_code=404, detail="Reporter script not found")
+    return FileResponse(script_path, media_type="text/x-python", filename="report_ai_status.py")
+
+
 # --- Voice Command ---
 @app.post("/api/voice/parse")
 async def voice_parse(body: VoiceParseRequest):
@@ -383,6 +512,96 @@ async def voice_parse(body: VoiceParseRequest):
                 )
             )
     return {"parsed": parsed, "created": created}
+
+
+# --- System Update (GitHub pull + rebuild + restart) ---
+@app.get("/api/system/update/status")
+def system_update_status():
+    root = Path(__file__).resolve().parent.parent
+    commit = ""
+    branch = ""
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=root, text=True, timeout=5
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, text=True, timeout=5
+        ).strip()
+    except Exception:
+        pass
+    log_path = root / "scripts" / "auto_update.log"
+    recent_log: list[str] = []
+    if log_path.is_file():
+        try:
+            recent_log = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
+        except OSError:
+            pass
+    return {"ok": True, "branch": branch, "commit": commit, "recent_log": recent_log}
+
+
+@app.post("/api/system/update")
+def trigger_system_update(
+    token: str | None = None,
+    x_update_token: str | None = Header(default=None),
+):
+    required = os.getenv("UPDATE_TOKEN", "").strip()
+    if required and (token != required and x_update_token != required):
+        raise HTTPException(status_code=403, detail="Invalid update token")
+
+    root = Path(__file__).resolve().parent.parent
+    script = root / "scripts" / "auto_update.ps1"
+    if not script.is_file():
+        raise HTTPException(status_code=404, detail="auto_update.ps1 not found")
+
+    # Log manual trigger immediately so /api/system/update/status confirms it ran
+    try:
+        from datetime import datetime
+        log_path = root / "scripts" / "auto_update.log"
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Manual update triggered via API.\n")
+    except OSError:
+        pass
+
+    # Prefer Windows Scheduled Task so updater runs completely outside uvicorn's process tree
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["schtasks", "/run", "/tn", "petable-auto-update"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                return {"ok": True, "started": True, "via": "scheduled_task", "message": "Fetch & update triggered"}
+        except Exception:
+            pass
+
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script),
+        "-LogUpToDate",
+    ]
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    subprocess.Popen(
+        cmd,
+        cwd=root,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return {"ok": True, "started": True, "via": "subprocess", "message": "Fetch & update triggered"}
 
 
 # --- Serve built frontend PWA if present ---

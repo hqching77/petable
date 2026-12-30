@@ -1,7 +1,23 @@
-node_modules/
-.venv/
+# Python
 __pycache__/
-*.pyc
-.env
-backend/petable.db
-petable.zip
+*.py[cod]
+backend/.venv/
+.venv/
+
+# Secrets & local runtime data
+backend/.env
+*.db
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+scripts/*.log
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

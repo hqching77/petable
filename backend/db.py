@@ -16,6 +16,9 @@ def init_db() -> None:
                 due_date TEXT,
                 priority TEXT NOT NULL DEFAULT 'normal',
                 source TEXT NOT NULL DEFAULT 'manual',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                deleted INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             );
 
@@ -43,6 +46,19 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS dismissed_homeworks (
                 hw_id TEXT PRIMARY KEY,
                 dismissed_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
+
+            CREATE TABLE IF NOT EXISTS homework_state (
+                hw_id TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+            );
+
+            CREATE TABLE IF NOT EXISTS notice_state (
+                notice_id TEXT PRIMARY KEY,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             );
 
             CREATE TABLE IF NOT EXISTS email_accounts (
@@ -83,6 +99,24 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'queued',
                 created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             );
+            """
+        )
+
+        # Migrate existing todos table columns
+        todo_cols = {row["name"] for row in conn.execute("PRAGMA table_info(todos)").fetchall()}
+        if "sort_order" not in todo_cols:
+            conn.execute("ALTER TABLE todos ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE todos SET sort_order = id WHERE sort_order = 0")
+        if "archived" not in todo_cols:
+            conn.execute("ALTER TABLE todos ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        if "deleted" not in todo_cols:
+            conn.execute("ALTER TABLE todos ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+
+        # Migrate legacy dismissed_homeworks into homework_state as deleted
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO homework_state (hw_id, sort_order, status)
+            SELECT hw_id, 0, 'deleted' FROM dismissed_homeworks
             """
         )
 

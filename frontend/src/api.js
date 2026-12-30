@@ -31,10 +31,33 @@ export const api = {
     request('/api/xuetang/homeworks', { method: 'POST', body: JSON.stringify(data) }),
   updateCustomHomework: (id, data) =>
     request(`/api/xuetang/homeworks/custom/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
-  deleteCustomHomework: (id) =>
-    request(`/api/xuetang/homeworks/custom/${id}`, { method: 'DELETE' }),
+  deleteCustomHomework: (id, permanent = false) =>
+    request(`/api/xuetang/homeworks/custom/${id}?permanent=${permanent ? 'true' : 'false'}`, {
+      method: 'DELETE',
+    }),
+  reorderHomeworks: (orderedIds) =>
+    request('/api/xuetang/homeworks/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ordered_ids: orderedIds }),
+    }),
+  setHomeworkState: (hwId, status) =>
+    request(`/api/xuetang/homeworks/state/${encodeURIComponent(hwId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
   dismissSyncedHomework: (hwId) =>
     request(`/api/xuetang/homeworks/dismiss/${encodeURIComponent(hwId)}`, { method: 'POST' }),
+  setNoticeRead: (noticeId, read = true) =>
+    request(`/api/xuetang/notices/read/${encodeURIComponent(noticeId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ read }),
+    }),
+  getNoticeDetail: (noticeId, course = '') =>
+    request(
+      `/api/xuetang/notices/detail/${encodeURIComponent(noticeId)}${
+        course ? `?course=${encodeURIComponent(course)}` : ''
+      }`
+    ),
 
   // Emails
   getEmails: (importantOnly = true) =>
@@ -55,7 +78,13 @@ export const api = {
   addTodo: (data) => request('/api/todos', { method: 'POST', body: JSON.stringify(data) }),
   updateTodo: (id, data) =>
     request(`/api/todos/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
-  deleteTodo: (id) => request(`/api/todos/${id}`, { method: 'DELETE' }),
+  reorderTodos: (orderedIds) =>
+    request('/api/todos/reorder', {
+      method: 'PUT',
+      body: JSON.stringify({ ordered_ids: orderedIds }),
+    }),
+  deleteTodo: (id, permanent = false) =>
+    request(`/api/todos/${id}?permanent=${permanent ? 'true' : 'false'}`, { method: 'DELETE' }),
 
   // Calendar
   getCalendar: () => request('/api/calendar'),
@@ -69,4 +98,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ transcript, auto_create: autoCreate }),
     }),
+
+  // System Update
+  getUpdateStatus: () => request('/api/system/update/status'),
+  triggerUpdate: () => request('/api/system/update', { method: 'POST' }),
 };
