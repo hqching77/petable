@@ -471,7 +471,7 @@ export default function App() {
     api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
   }, [importantOnly]);
 
-  const handleSyncEmails = async () => {
+  const handleSyncEmails = async (nextImportantOnly = importantOnly) => {
     setSyncingEmails(true);
     setEmailSyncErrors([]);
     try {
@@ -479,7 +479,7 @@ export default function App() {
       if (syncRes.errors?.length) {
         setEmailSyncErrors(syncRes.errors);
       }
-      const res = await api.getEmails(importantOnly);
+      const res = await api.getEmails(nextImportantOnly);
       setEmails(res.emails || []);
       api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
     } catch (err) {
@@ -1369,17 +1369,23 @@ export default function App() {
             <div className="tabs">
               <button
                 className={`tab ${importantOnly ? 'active' : ''}`}
-                onClick={() => setImportantOnly(true)}
+                onClick={() => {
+                  setImportantOnly(true);
+                  handleSyncEmails(true);
+                }}
               >
                 Important
               </button>
               <button
                 className={`tab ${!importantOnly ? 'active' : ''}`}
-                onClick={() => setImportantOnly(false)}
+                onClick={() => {
+                  setImportantOnly(false);
+                  handleSyncEmails(false);
+                }}
               >
                 All
               </button>
-              <button className="btn-icon" onClick={handleSyncEmails} disabled={syncingEmails} title="Sync IMAP">
+              <button className="btn-icon" onClick={() => handleSyncEmails(importantOnly)} disabled={syncingEmails} title="Sync IMAP">
                 <RefreshCw size={14} />
               </button>
             </div>
