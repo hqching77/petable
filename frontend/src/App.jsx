@@ -1377,7 +1377,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* 3. Important Emails */}
+        {/* 3. Email */}
         <section className="card">
           <div className="card-header">
             <div className="card-title">
@@ -1676,11 +1676,11 @@ export default function App() {
           </div>
         </section>
 
-        {/* 5. Today's Courses */}
+        {/* 5. Courses */}
         <section className="card">
           <div className="card-header">
             <div className="card-title">
-              <GraduationCap size={17} /> Today&apos;s Courses
+              <GraduationCap size={17} /> Courses
             </div>
             <span className="badge">{courses.courses?.length || 0}</span>
           </div>
