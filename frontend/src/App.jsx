@@ -36,12 +36,26 @@ const COURSE_PALETTE = [
   { color: '#a78bfa', bg: 'rgba(167, 139, 250, 0.12)' },
 ];
 
-function courseStyle(name) {
-  let hash = 0;
-  for (let i = 0; i < (name || '').length; i++) {
-    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+function courseStyle(dateStr) {
+  let offset = 0;
+  if (dateStr) {
+    const clean = String(dateStr).replace(/[^0-9]/g, '');
+    let target = null;
+    if (clean.length === 8) {
+      target = new Date(Number(clean.slice(0, 4)), Number(clean.slice(4, 6)) - 1, Number(clean.slice(6, 8)));
+    } else {
+      const parsed = new Date(dateStr);
+      if (!Number.isNaN(parsed.getTime())) {
+        target = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+      }
+    }
+    if (target) {
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      offset = Math.max(0, Math.round((target - today) / 86400000));
+    }
   }
-  const p = COURSE_PALETTE[hash % COURSE_PALETTE.length];
+  const p = COURSE_PALETTE[offset % COURSE_PALETTE.length];
   return { '--course-color': p.color, '--course-bg': p.bg };
 }
 
@@ -372,7 +386,13 @@ export default function App() {
     const aiTimer = setInterval(() => {
       api.getAiStatus().then(setAiStatus).catch(() => {});
     }, 5000);
-    return () => clearInterval(aiTimer);
+    const autoRefreshTimer = setInterval(() => {
+      loadAll();
+    }, 60000);
+    return () => {
+      clearInterval(aiTimer);
+      clearInterval(autoRefreshTimer);
+    };
   }, [loadAll]);
 
   useEffect(() => {
@@ -1542,7 +1562,7 @@ export default function App() {
               courses.courses.map((c, idx) => (
                 <div
                   className={`course-item ${c.skipped ? 'skipped' : ''}`}
-                  style={courseStyle(c.course)}
+                  style={courseStyle(c.date)}
                   key={c.course_key || idx}
                 >
                   <div className="course-time">
