@@ -178,121 +178,104 @@ def _inspect_agy_transcript(transcript_path: Path) -> dict[str, Any]:
     return info
 
 
+def _active_agy_conversations() -> dict[str, tuple[float, str]]:
+    """Only the CLI's STATUS column determines which conversations are open."""
+    try:
+        result = subprocess.run(
+            ["agy", "conversations", "list", "--limit", "0"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=5, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+    active = {}
+    for line in result.stdout.splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        match = re.fullmatch(
+            r"\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s+"
+            r"[\d.,]+\s*(?:[KMGT]?i?B|bytes?)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+active(?:\s+(.*))?",
+            line, re.I,
+        )
+        if match:
+            cid, modified, title = match.groups()
+            try:
+                timestamp = datetime.fromisoformat(modified).timestamp()
+            except ValueError:
+                timestamp = 0.0
+            active[cid.lower()] = (timestamp, (title or "").strip())
+    return active
+
+
 def collect_agy_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    home = Path.home()
-    agy_dir = home / ".gemini" / "antigravity-cli"
-    agy_running = any(p in procs for p in ("antigravity", "agy", "antigravity-cli"))
-    now = time.time()
+    agy_dir = Path.home() / ".gemini" / "antigravity-cli"
+    active = _active_agy_conversations()
+    agy_running = bool(active) or any(p in procs for p in ("antigravity", "agy", "antigravity-cli"))
     sessions: list[dict[str, Any]] = []
 
+    # Enrich only CLI-confirmed conversations. Local history cannot add sessions.
+    details = {}
     db_path = agy_dir / "conversation_summaries.db"
-    if db_path.is_file():
+    if active and db_path.is_file():
         try:
-            uri = f"file:{db_path.as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """
-                SELECT conversation_id, title, preview, last_modified_time,
-                       workspace_uris, status, not_fully_idle, has_waiting_steps
-                FROM conversation_summaries
-                WHERE non_top_level = 0 AND killed = 0
-                ORDER BY last_modified_time DESC
-                LIMIT ?
-                """,
-                (MAX_SESSIONS_PER_AGENT,),
-            ).fetchall()
-            conn.close()
-
-            for row in rows:
-                cid = str(row["conversation_id"])
-                ts = _parse_iso_to_ts(row["last_modified_time"])
-                tr_path = agy_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-                tr_info = _inspect_agy_transcript(tr_path)
-                ts = max(ts, tr_info["mtime"])
-                if ts > 0 and (now - ts) > MAX_SESSION_AGE_SECONDS and len(sessions) >= 3:
-                    continue
-
-                raw_status = str(row["status"] or "").upper()
-                not_idle = bool(row["not_fully_idle"])
-                waiting = bool(row["has_waiting_steps"])
-                age = (now - ts) if ts > 0 else 1e9
-
-                if waiting:
-                    state, label = "waiting", "Needs input"
-                elif ("RUNNING" in raw_status or not_idle) and age <= 900:
-                    state, label = "working", "Replying..."
-                elif tr_info["state"] == "working" and age <= 180 and agy_running:
-                    state, label = "working", "Replying..."
-                else:
-                    state, label = "done", "Done replying"
-
-                workspace = ""
-                try:
-                    uris = json.loads(row["workspace_uris"] or "[]")
-                    if isinstance(uris, list) and uris:
-                        workspace = _basename_from_uri_or_path(str(uris[0]))
-                except Exception:
-                    pass
-
-                title = _clean_text(row["title"], 70) or _clean_text(row["preview"], 70) or tr_info["last_user"] or cid[:8]
-                last_msg = tr_info["last_reply"] or tr_info["last_user"] or label
-
-                sessions.append(
-                    {
-                        "id": f"agy:{cid}",
-                        "agent_id": "antigravity-cli",
-                        "agent_name": "AGY",
-                        "agent": "Antigravity CLI",
-                        "title": title,
-                        "display_name": title,
-                        "workspace": workspace,
-                        "directory": workspace,
-                        "state": state,
-                        "status": state,
-                        "state_label": label,
-                        "last_message": last_msg,
-                        "summary": last_msg,
-                        "full_reply": tr_info.get("full_reply") or last_msg,
-                        "updated_at": _ts_to_local_iso(ts),
-                        "last_active": _ts_to_local_iso(ts),
-                        "updated_ts": round(ts, 1),
-                    }
-                )
-        except Exception:
+            conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2.0)
+            try:
+                conn.row_factory = sqlite3.Row
+                for cid in active:
+                    row = conn.execute(
+                        """SELECT title, workspace_uris, status, not_fully_idle, has_waiting_steps
+                           FROM conversation_summaries WHERE conversation_id = ?""",
+                        (cid,),
+                    ).fetchone()
+                    if row:
+                        details[cid] = dict(row)
+            finally:
+                conn.close()
+        except sqlite3.Error:
             pass
 
-    # Fallback: scan brain/*/transcript.jsonl if DB unavailable or empty
-    if not sessions and (agy_dir / "brain").is_dir():
-        candidates: list[tuple[float, str, Path]] = []
-        for child in (agy_dir / "brain").iterdir():
-            if not child.is_dir():
-                continue
-            tr_path = child / ".system_generated" / "logs" / "transcript.jsonl"
-            if tr_path.is_file():
-                try:
-                    candidates.append((tr_path.stat().st_mtime, child.name, tr_path))
-                except OSError:
-                    pass
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for mtime, cid, tr_path in candidates[:MAX_SESSIONS_PER_AGENT]:
-            tr_info = _inspect_agy_transcript(tr_path)
-            state = tr_info["state"] or "done"
-            label = "Replying..." if state == "working" else "Idle"
-            sessions.append(
-                {
-                    "id": f"agy:{cid}",
-                    "agent_id": "antigravity-cli",
-                    "agent_name": "AGY",
-                    "title": tr_info["last_user"] or cid[:8],
-                    "workspace": "",
-                    "state": state,
-                    "state_label": label,
-                    "last_message": tr_info["last_reply"] or label,
-                    "updated_at": _ts_to_local_iso(mtime),
-                    "updated_ts": round(mtime, 1),
-                }
-            )
+    for cid, (ts, cli_title) in active.items():
+        row = details.get(cid, {})
+        tr_path = agy_dir / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        tr_info = _inspect_agy_transcript(tr_path)
+        ts = max(ts, tr_info["mtime"])
+        if row.get("has_waiting_steps"):
+            state, label = "waiting", "Needs input"
+        elif "RUNNING" in str(row.get("status")).upper() or row.get("not_fully_idle") or tr_info["state"] == "working":
+            state, label = "working", "Replying..."
+        else:
+            state, label = "done", "Done replying"
+
+        workspace = ""
+        try:
+            uris = json.loads(row.get("workspace_uris") or "[]")
+            if isinstance(uris, list) and uris:
+                workspace = _basename_from_uri_or_path(str(uris[0]))
+        except (ValueError, TypeError):
+            pass
+        title = _clean_text(row.get("title") or cli_title, 70) or tr_info["last_user"] or cid[:8]
+        last_msg = tr_info["last_reply"] or tr_info["last_user"] or label
+        sessions.append(
+            {
+                "id": f"agy:{cid}",
+                "agent_id": "antigravity-cli",
+                "agent_name": "AGY",
+                "agent": "Antigravity CLI",
+                "title": title,
+                "display_name": title,
+                "workspace": workspace,
+                "directory": workspace,
+                "state": state,
+                "status": state,
+                "state_label": label,
+                "last_message": last_msg,
+                "summary": last_msg,
+                "full_reply": tr_info.get("full_reply") or last_msg,
+                "updated_at": _ts_to_local_iso(ts),
+                "last_active": _ts_to_local_iso(ts),
+                "updated_ts": round(ts, 1),
+            }
+        )
 
     working_cnt = sum(1 for s in sessions if s["state"] == "working")
     waiting_cnt = sum(1 for s in sessions if s["state"] == "waiting")
@@ -314,7 +297,7 @@ def collect_agy_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[str
         summary_parts.append(f"{waiting_cnt} waiting")
     if done_cnt:
         summary_parts.append(f"{done_cnt} done")
-    summary_text = ", ".join(summary_parts) if summary_parts else ("No recent sessions" if agy_dir.exists() else "Not found on Main PC")
+    summary_text = ", ".join(summary_parts) if summary_parts else ("No active sessions" if agy_dir.exists() else "Not found on Main PC")
 
     latest_ts = max((s["updated_ts"] for s in sessions), default=0.0)
     agent = {
