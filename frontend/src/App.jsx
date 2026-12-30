@@ -8,8 +8,10 @@ import {
   EyeOff,
   GraduationCap,
   Mail,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Plus,
   RefreshCw,
   Send,
@@ -64,6 +66,25 @@ export default function App() {
   const [showVoice, setShowVoice] = useState(false);
   const [selectedSession, setSelectedSession] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.();
+      } else {
+        await document.exitFullscreen?.();
+      }
+    } catch {
+      // Ignore if browser restricts fullscreen (e.g., iOS Safari requires Add to Home Screen)
+    }
+  };
   const [accounts, setAccounts] = useState([]);
   const [newAccount, setNewAccount] = useState({
     label: '',
@@ -306,6 +327,9 @@ export default function App() {
         <div className="topbar-actions">
           <button className="btn btn-voice" onClick={() => setShowVoice(true)}>
             <Mic size={16} /> Voice Add
+          </button>
+          <button className="btn" onClick={toggleFullscreen} title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}>
+            {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
           <button className="btn" onClick={loadAll} title="Refresh all">
             <RefreshCw size={15} />
