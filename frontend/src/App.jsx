@@ -443,9 +443,26 @@ export default function App() {
     const autoRefreshTimer = setInterval(() => {
       loadAll();
     }, 60000);
+    // Auto-reload the page whenever the spare PC deploys a new frontend build
+    const currentScript = document.querySelector('script[type="module"][src*="/assets/"]')?.getAttribute('src');
+    const versionTimer = setInterval(async () => {
+      if (!currentScript) return;
+      try {
+        const res = await fetch('/', { cache: 'no-store' });
+        if (!res.ok) return;
+        const html = await res.text();
+        const m = html.match(/src="(\/assets\/[^"]+\.js)"/);
+        if (m && m[1] !== currentScript) {
+          window.location.reload();
+        }
+      } catch {
+        // Ignore transient errors while uvicorn is restarting
+      }
+    }, 15000);
     return () => {
       clearInterval(aiTimer);
       clearInterval(autoRefreshTimer);
+      clearInterval(versionTimer);
     };
   }, [loadAll]);
 
