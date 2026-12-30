@@ -8,6 +8,7 @@ import {
   Circle,
   Cpu,
   ExternalLink,
+  Eye,
   EyeOff,
   Folder,
   GraduationCap,
@@ -35,6 +36,23 @@ const COURSE_PALETTE = [
   { color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.12)' },
   { color: '#a78bfa', bg: 'rgba(167, 139, 250, 0.12)' },
 ];
+
+function formatCourseDayDate(dateStr) {
+  let d = new Date();
+  if (dateStr) {
+    const clean = String(dateStr).replace(/[^0-9]/g, '');
+    if (clean.length === 8) {
+      d = new Date(Number(clean.slice(0, 4)), Number(clean.slice(4, 6)) - 1, Number(clean.slice(6, 8)));
+    } else {
+      const parsed = new Date(dateStr);
+      if (!Number.isNaN(parsed.getTime())) d = parsed;
+    }
+  }
+  const day = d.toLocaleDateString('en-US', { weekday: 'short' });
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const dt = String(d.getDate()).padStart(2, '0');
+  return `${day} ${m}/${dt}`;
+}
 
 function courseStyle(dateStr) {
   let offset = 0;
@@ -233,6 +251,7 @@ export default function App() {
   const [aiTab, setAiTab] = useState('all');
 
   const [courses, setCourses] = useState({ ok: true, courses: [], error: null });
+  const [showSkippedCourses, setShowSkippedCourses] = useState(false);
   const [xuetang, setXuetang] = useState({ ok: true, homeworks: [], notifications: [], error: null });
   const [xtTab, setXtTab] = useState('hw'); // 'hw' | 'notice' | 'archive'
   const [selectedNotice, setSelectedNotice] = useState(null);
@@ -1559,32 +1578,83 @@ export default function App() {
               </div>
             )}
             {courses.courses?.length ? (
-              courses.courses.map((c, idx) => (
-                <div
-                  className={`course-item ${c.skipped ? 'skipped' : ''}`}
-                  style={courseStyle(c.date)}
-                  key={c.course_key || idx}
-                >
-                  <div className="course-time">
-                    {c.start_time}
-                    {c.end_time ? ` - ${c.end_time}` : ''}
-                  </div>
-                  <div className="item-main">
-                    <div className="item-title">{c.course}</div>
-                    <div className="item-meta">
-                      {c.room && <span>@ {c.room}</span>}
-                      {c.status && <span className="badge">{c.status}</span>}
-                    </div>
-                  </div>
-                  <button
-                    className="btn-icon"
-                    onClick={() => toggleSkipCourse(c)}
-                    title={c.skipped ? 'Restore course' : 'Skip / gray out course'}
+              <>
+                {courses.courses.filter((c) => !c.skipped).map((c, idx) => (
+                  <div
+                    className="course-item"
+                    style={courseStyle(c.date)}
+                    key={c.course_key || idx}
                   >
-                    <EyeOff size={15} />
-                  </button>
-                </div>
-              ))
+                    <div className="course-time">
+                      <div style={{ fontSize: '0.72rem', opacity: 0.85 }}>{formatCourseDayDate(c.date)}</div>
+                      <div>
+                        {c.start_time}
+                        {c.end_time ? ` - ${c.end_time}` : ''}
+                      </div>
+                    </div>
+                    <div className="item-main">
+                      <div className="item-title">{c.course}</div>
+                      <div className="item-meta">
+                        {c.room && <span>@ {c.room}</span>}
+                        {c.status && <span className="badge">{c.status}</span>}
+                      </div>
+                    </div>
+                    <button
+                      className="btn-icon"
+                      onClick={() => toggleSkipCourse(c)}
+                      title="Skip / collapse course"
+                    >
+                      <EyeOff size={15} />
+                    </button>
+                  </div>
+                ))}
+
+                {courses.courses.some((c) => c.skipped) && (
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      className="btn"
+                      style={{ width: '100%', justifyContent: 'space-between', padding: '7px 12px', fontSize: '0.8rem', opacity: 0.8 }}
+                      onClick={() => setShowSkippedCourses((v) => !v)}
+                    >
+                      <span>Not going ({courses.courses.filter((c) => c.skipped).length})</span>
+                      <span>{showSkippedCourses ? '▾' : '▸'}</span>
+                    </button>
+                    {showSkippedCourses && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                        {courses.courses.filter((c) => c.skipped).map((c, idx) => (
+                          <div
+                            className="course-item skipped"
+                            style={courseStyle(c.date)}
+                            key={c.course_key || `skip-${idx}`}
+                          >
+                            <div className="course-time">
+                              <div style={{ fontSize: '0.72rem', opacity: 0.85 }}>{formatCourseDayDate(c.date)}</div>
+                              <div>
+                                {c.start_time}
+                                {c.end_time ? ` - ${c.end_time}` : ''}
+                              </div>
+                            </div>
+                            <div className="item-main">
+                              <div className="item-title">{c.course}</div>
+                              <div className="item-meta">
+                                {c.room && <span>@ {c.room}</span>}
+                                <span className="badge">Not going</span>
+                              </div>
+                            </div>
+                            <button
+                              className="btn-icon"
+                              onClick={() => toggleSkipCourse(c)}
+                              title="Turn eye back on (going)"
+                            >
+                              <Eye size={15} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
             ) : (
               <div className="empty">No courses scheduled for today.</div>
             )}
