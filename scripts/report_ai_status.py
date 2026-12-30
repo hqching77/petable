@@ -278,7 +278,7 @@ def collect_agy_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[str
         for mtime, cid, tr_path in candidates[:MAX_SESSIONS_PER_AGENT]:
             tr_info = _inspect_agy_transcript(tr_path)
             state = tr_info["state"] or "done"
-            label = "Replying..." if state == "working" else "Done replying"
+            label = "Replying..." if state == "working" else "Idle"
             sessions.append(
                 {
                     "id": f"agy:{cid}",
@@ -335,6 +335,98 @@ def collect_agy_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[str
 # ---------------------------------------------------------------------------
 # Codex (VSCode / CLI) multi-session collector
 # ---------------------------------------------------------------------------
+def _codex_request_label(payload: dict[str, Any]) -> str | None:
+    kind = payload.get("type")
+    if kind in ("request_user_input", "request_user_input_request"):
+        return "Needs input"
+    if kind in ("exec_approval_request", "apply_patch_approval_request", "request_permissions", "approval_request",
+                "request_permissions_request", "elicitation_request"):
+        return "Needs approval"
+    if kind not in ("function_call", "custom_tool_call"):
+        return None
+
+    name = str(payload.get("name") or "").split(".")[-1]
+    if name in ("request_user_input", "request_user_input_async", "ask_user"):
+        return "Needs input"
+    if name == "request_permissions":
+        return "Needs approval"
+    if name not in ("exec", "exec_command", "shell", "shell_command"):
+        return None
+    args = payload.get("arguments") or payload.get("input") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            # Codex desktop wraps exec_command in a JavaScript tool call.
+            if name == "exec" and re.search(
+                r"""\btools\.exec_command\s*\(\s*\{.*?\bsandbox_permissions["']?\s*:\s*["']require_escalated["']""",
+                args, re.DOTALL,
+            ):
+                return "Needs approval"
+    if isinstance(args, dict) and args.get("sandbox_permissions") == "require_escalated":
+        return "Needs approval"
+    return None
+
+
+def _asks_for_confirmation(reply: str) -> bool:
+    return bool(re.search(
+        r"\b(?:please confirm|can you confirm|should I|shall I|do you (?:want|allow) me to|"
+        r"would you like me to|may I proceed|please approve|waiting for your (?:approval|confirmation))\b"
+        r"|请(?:你)?确认|是否(?:允许|继续)|需要你(?:确认|批准)|要我.{0,40}吗[？?]",
+        reply[-600:], re.IGNORECASE,
+    ))
+
+
+def _codex_turn_state(events: list[dict[str, Any]], age: float) -> tuple[str, str]:
+    # Only an observed turn boundary or a corresponding result resolves a request.
+    pending: dict[str, str] = {}
+    state = ("working", "Replying...") if age <= 15 else ("idle", "Idle")
+    active = ("working", "Replying...") if age <= 180 else ("idle", "Idle")
+    last_message = ""
+    for event in events:
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("type")
+        role = payload.get("role")
+        if kind in ("task_started", "turn_started", "user_message") or (kind == "message" and role == "user"):
+            pending.clear()
+            last_message = ""
+            state = active
+        elif kind in ("turn_aborted", "turn_cancelled", "turn_failed"):
+            pending.clear()
+            last_message = ""
+            state = ("done", "Stopped")
+        elif kind in ("task_complete", "turn_complete"):
+            pending.clear()
+            final = payload.get("last_agent_message") or last_message
+            state = ("waiting", "Needs input") if _asks_for_confirmation(str(final)) else ("done", "Done replying")
+        elif kind == "agent_message" or (kind == "message" and role == "assistant"):
+            content = payload.get("message") or payload.get("content") or payload.get("text") or ""
+            if isinstance(content, list):
+                content = " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+            last_message = str(content)
+            if payload.get("phase") == "final_answer":
+                state = ("waiting", "Needs input") if _asks_for_confirmation(last_message) else ("done", "Done replying")
+            else:
+                state = active
+        elif kind in ("function_call_output", "custom_tool_call_output", "exec_approval_response", "approval_response",
+                      "apply_patch_approval_response", "request_user_input_response",
+                      "request_permissions_response", "exec_command_end", "patch_apply_end"):
+            key = payload.get("call_id") or payload.get("request_id") or payload.get("id")
+            if key or kind.endswith("_response") or kind.endswith("_end"):
+                pending.pop(str(key or ""), None)
+            state = active
+        elif label := _codex_request_label(payload):
+            key = payload.get("call_id") or payload.get("request_id") or payload.get("id")
+            pending[str(key or "")] = label
+        elif kind in ("function_call", "custom_tool_call", "reasoning", "agent_reasoning", "agent_reasoning_raw_content"):
+            state = active
+    if pending:
+        return "waiting", "Needs approval" if "Needs approval" in pending.values() else "Needs input"
+    return state
+
+
 def _inspect_codex_rollout(path: Path) -> dict[str, Any]:
     """Inspect rollout JSONL file to determine if Codex session is working, waiting, or done replying."""
     info: dict[str, Any] = {
@@ -361,23 +453,27 @@ def _inspect_codex_rollout(path: Path) -> dict[str, Any]:
         if isinstance(cwd, str):
             info["workspace"] = _basename_from_uri_or_path(cwd)
 
-    lines = _read_tail_lines(path, max_bytes=65536, max_lines=60)
-    age = time.time() - mtime
-    inferred_state: str | None = None
-    inferred_label: str | None = None
-
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
+    lines = _read_tail_lines(path, max_bytes=262144, max_lines=300)
+    events = []
+    for line in lines:
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(obj, dict):
+            events.append(obj)
+    # Windows can keep the file mtime stale until Codex closes its log handle.
+    for event in reversed(events):
+        stamp = _parse_iso_to_ts(event.get("timestamp"))
+        if stamp > 0:
+            info["mtime"] = stamp
+            break
+    info["state"], info["state_label"] = _codex_turn_state(events, time.time() - info["mtime"])
 
-        top_type = str(obj.get("type") or "")
+    for obj in reversed(events):
+        top_type = obj.get("type")
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-        ptype = str(payload.get("type") or "")
+        ptype = payload.get("type")
 
         # Extract last assistant/user text for preview
         if top_type == "event_msg":
@@ -404,36 +500,6 @@ def _inspect_codex_rollout(path: Path) -> dict[str, Any]:
                 info["full_reply"] = extracted.strip()[:4000]
             elif role == "user" and extracted and not info["last_user"]:
                 info["last_user"] = _clean_text(extracted, 90)
-
-        # Determine run state from the newest meaningful event
-        if inferred_state is None:
-            if top_type == "event_msg":
-                if ptype in ("task_complete", "turn_complete"):
-                    inferred_state, inferred_label = "done", "Done replying"
-                elif ptype == "turn_aborted":
-                    inferred_state, inferred_label = "done", "Stopped"
-                elif ptype in ("exec_approval_request", "apply_patch_approval_request", "request_user_input"):
-                    inferred_state, inferred_label = ("waiting", "Needs approval") if age <= 1800 else ("done", "Done replying")
-                elif ptype in ("task_started", "user_message", "agent_reasoning", "agent_reasoning_raw_content"):
-                    inferred_state, inferred_label = ("working", "Replying...") if age <= 180 else ("done", "Done replying")
-                elif ptype == "agent_message":
-                    inferred_state, inferred_label = ("working", "Replying...") if age <= 10 else ("done", "Done replying")
-            elif top_type == "response_item":
-                if ptype in ("function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "reasoning"):
-                    inferred_state, inferred_label = ("working", "Replying...") if age <= 180 else ("done", "Done replying")
-                elif ptype == "message":
-                    role = str(payload.get("role") or "")
-                    if role == "user":
-                        inferred_state, inferred_label = ("working", "Replying...") if age <= 180 else ("done", "Done replying")
-                    elif role == "assistant":
-                        inferred_state, inferred_label = ("working", "Replying...") if age <= 10 else ("done", "Done replying")
-
-    if inferred_state:
-        info["state"] = inferred_state
-        info["state_label"] = inferred_label or ("Replying..." if inferred_state == "working" else "Done replying")
-    elif age <= 15:
-        info["state"] = "working"
-        info["state_label"] = "Replying..."
 
     return info
 
@@ -465,8 +531,7 @@ def _find_codex_rollout_files(codex_dir: Path) -> dict[str, Path]:
 
 
 def collect_codex_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    home = Path.home()
-    codex_dir = home / ".codex"
+    codex_dir = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
     codex_running = any(p in procs for p in ("codex", "code"))
     now = time.time()
 
@@ -578,8 +643,8 @@ def collect_codex_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[s
             last_msg = rollout_info["last_reply"] or rollout_info["last_user"] or label
         else:
             age = (now - ts) if ts > 0 else 1e9
-            state = "working" if age <= 30 else "done"
-            label = "Replying..." if state == "working" else "Done replying"
+            state = "working" if age <= 30 else "idle"
+            label = "Replying..." if state == "working" else "Idle"
             workspace = item["workspace"]
             title = item["title"] or item["id"][:8]
             last_msg = label
@@ -605,17 +670,17 @@ def collect_codex_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[s
                 "updated_ts": round(ts, 1),
             }
         )
-        if len(sessions) >= MAX_SESSIONS_PER_AGENT:
-            break
 
+    sessions.sort(key=lambda session: (session["state"] != "waiting", -session["updated_ts"]))
+    sessions = sessions[:MAX_SESSIONS_PER_AGENT]
     working_cnt = sum(1 for s in sessions if s["state"] == "working")
     waiting_cnt = sum(1 for s in sessions if s["state"] == "waiting")
     done_cnt = sum(1 for s in sessions if s["state"] == "done")
 
-    if working_cnt > 0:
-        agg_status = "working"
-    elif waiting_cnt > 0:
+    if waiting_cnt > 0:
         agg_status = "waiting"
+    elif working_cnt > 0:
+        agg_status = "working"
     elif sessions or codex_running:
         agg_status = "done" if done_cnt > 0 else "idle"
     else:
@@ -651,8 +716,8 @@ def collect_local_ai_status() -> dict[str, Any]:
     agy_agent, agy_sessions = collect_agy_sessions(procs)
     codex_agent, codex_sessions = collect_codex_sessions(procs)
 
-    # Order sessions: working -> waiting -> done, then newest first
-    priority = {"working": 0, "waiting": 1, "done": 2, "idle": 3, "offline": 4}
+    # Keep prompts that need user action visible first.
+    priority = {"waiting": 0, "working": 1, "done": 2, "idle": 3, "offline": 4}
     all_sessions = sorted(
         agy_sessions + codex_sessions,
         key=lambda s: (priority.get(s["state"], 9), -float(s.get("updated_ts") or 0.0)),

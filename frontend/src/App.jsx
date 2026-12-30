@@ -963,7 +963,7 @@ export default function App() {
         <div className="ai-summary-strip" onClick={!aiStatus.connected ? openSettings : undefined}>
           <span
             className={`dot ${
-              (aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? (workingCount > 0 ? 'working' : waitingCount > 0 ? 'waiting' : 'done') : 'offline'
+              (aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? (waitingCount > 0 ? 'waiting' : workingCount > 0 ? 'working' : doneCount > 0 ? 'done' : 'idle') : 'offline'
             }`}
           />
           <strong>{(aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? aiStatus.host || 'Main PC' : 'Main PC Offline'}</strong>
@@ -971,7 +971,7 @@ export default function App() {
             <span className="ai-summary-counts">
               {workingCount > 0 && <span className="state-chip working">{workingCount} Replying</span>}
               {waitingCount > 0 && <span className="state-chip waiting">{waitingCount} Waiting</span>}
-              <span className="state-chip done">{doneCount} Done</span>
+              {doneCount > 0 && <span className="state-chip done">{doneCount} Done</span>}
             </span>
           ) : (
             <span className="ai-summary-hint">Tap Settings to connect</span>
@@ -1043,9 +1043,9 @@ export default function App() {
                         {s.state === 'working'
                           ? 'Replying'
                           : s.state === 'waiting'
-                          ? 'Needs Input'
+                          ? s.state_label || 'Needs Input'
                           : s.state === 'done'
-                          ? 'Done'
+                          ? s.state_label === 'Stopped' ? 'Stopped' : 'Done'
                           : s.state_label || s.state}
                       </span>
                       {s.workspace && (

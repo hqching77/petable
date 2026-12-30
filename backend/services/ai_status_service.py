@@ -1,11 +1,16 @@
 import json
 import re
 import subprocess
+import sys
 import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+# The downloadable reporter also supplies the local Codex detector.
+sys.path.append(str(Path(__file__).resolve().parents[2]))
+from scripts.report_ai_status import collect_codex_sessions  # noqa: E402
 
 # In-memory store for remote push reports (when petable runs on spare PC)
 _REMOTE_REPORT: dict[str, Any] = {}
@@ -79,91 +84,6 @@ def _extract_text_from_content(content: Any) -> str:
                     parts.append(t)
         return "\n".join(p.strip() for p in parts if p and p.strip()).strip()
     return ""
-
-
-def _collect_codex_sessions(codex_dir: Path, is_running: bool) -> list[dict[str, Any]]:
-    sessions: list[dict[str, Any]] = []
-    if not codex_dir.exists():
-        return sessions
-
-    # Map session id -> thread_name from session_index.jsonl
-    index_names: dict[str, str] = {}
-    idx_file = codex_dir / "session_index.jsonl"
-    if idx_file.exists():
-        try:
-            for line in idx_file.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
-                try:
-                    obj = json.loads(line)
-                    sid = str(obj.get("id") or obj.get("session_id") or "")
-                    name = str(obj.get("thread_name") or obj.get("title") or "").strip()
-                    if sid and name:
-                        index_names[sid] = name
-                except json.JSONDecodeError:
-                    pass
-        except OSError:
-            pass
-
-    sessions_root = codex_dir / "sessions"
-    if not sessions_root.exists():
-        return sessions
-
-    try:
-        files = sorted(sessions_root.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
-    except OSError:
-        files = []
-
-    for f in files:
-        try:
-            mtime = f.stat().st_mtime
-            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-
-        cwd = ""
-        sid = f.stem
-        last_reply = ""
-        for line in lines[:25]:
-            try:
-                obj = json.loads(line)
-                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
-                if not cwd and isinstance(payload, dict) and payload.get("cwd"):
-                    cwd = str(payload["cwd"])
-                if isinstance(payload, dict) and payload.get("id") and obj.get("type") == "session_meta":
-                    sid = str(payload["id"])
-            except json.JSONDecodeError:
-                pass
-
-        for line in reversed(lines[-120:]):
-            try:
-                obj = json.loads(line)
-                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
-                if not isinstance(payload, dict):
-                    continue
-                role = payload.get("role") or obj.get("role")
-                ev_type = payload.get("type") or obj.get("type")
-                if role == "assistant" or ev_type in ("agent_message", "assistant_message"):
-                    txt = _extract_text_from_content(payload.get("content") or payload.get("message") or payload.get("text"))
-                    if txt:
-                        last_reply = txt[:4000]
-                        break
-            except json.JSONDecodeError:
-                pass
-
-        sessions.append(
-            {
-                "id": f"codex:{sid}",
-                "agent": "Codex (VSCode)",
-                "agent_id": "codex-vscode",
-                "directory": _dir_basename(cwd) or "codex",
-                "cwd": cwd,
-                "session_name": index_names.get(sid) or _dir_basename(cwd) or sid[:12],
-                "status": _status_from_activity(mtime, is_running),
-                "last_active": datetime.fromtimestamp(mtime).isoformat(timespec="minutes"),
-                "summary": _first_sentence(last_reply) or "Active Codex session",
-                "full_reply": _clean_reply_text(last_reply) or "No assistant reply recorded yet.",
-            }
-        )
-    return sessions
 
 
 def _extract_project_dir(text: str) -> str:
@@ -308,15 +228,16 @@ def collect_local_ai_status() -> dict[str, Any]:
     procs = _running_process_names()
 
     agy_running = any(p in procs for p in ("antigravity", "agy", "antigravity-cli"))
-    codex_running = any(p in procs for p in ("codex", "code"))
 
     agy_sessions = _collect_agy_sessions(home / ".gemini" / "antigravity-cli", agy_running)
-    codex_sessions = _collect_codex_sessions(home / ".codex", codex_running)
+    codex_agent, codex_sessions = collect_codex_sessions(procs)
+    for session in codex_sessions:
+        session["session_name"] = session["display_name"]
     all_sessions = _apply_display_names(agy_sessions + codex_sessions)
     all_sessions.sort(key=lambda s: s.get("last_active") or "", reverse=True)
+    all_sessions.sort(key=lambda s: s.get("state") != "waiting")
 
     agy_top = agy_sessions[0] if agy_sessions else None
-    codex_top = codex_sessions[0] if codex_sessions else None
 
     return {
         "source": "local",
@@ -332,14 +253,7 @@ def collect_local_ai_status() -> dict[str, Any]:
                 "last_active": agy_top["last_active"] if agy_top else None,
                 "last_task": agy_top["summary"] if agy_top else "No active session",
             },
-            {
-                "id": "codex-vscode",
-                "name": "Codex (VSCode)",
-                "status": codex_top["status"] if codex_top else ("idle" if codex_running else "offline"),
-                "process_running": codex_running,
-                "last_active": codex_top["last_active"] if codex_top else None,
-                "last_task": codex_top["summary"] if codex_top else "No active session",
-            },
+            codex_agent,
         ],
     }
 
