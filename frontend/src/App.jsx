@@ -391,6 +391,13 @@ export default function App() {
   const [updatingServer, setUpdatingServer] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
   const [accounts, setAccounts] = useState([]);
+  const accountLabelByEmail = React.useMemo(() => {
+    const m = {};
+    for (const a of accounts) {
+      if (a.email) m[a.email] = a.label || a.email;
+    }
+    return m;
+  }, [accounts]);
   const [newAccount, setNewAccount] = useState({
     label: '',
     email: '',
@@ -469,6 +476,7 @@ export default function App() {
   useEffect(() => {
     api.getEmails(importantOnly).then((r) => setEmails(r.emails || [])).catch(() => {});
     api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
+    api.getEmailAccounts().then((r) => setAccounts(r.accounts || [])).catch(() => {});
   }, [importantOnly]);
 
   const handleSyncEmails = async (nextImportantOnly = importantOnly) => {
@@ -1385,8 +1393,15 @@ export default function App() {
               >
                 All
               </button>
-              <button className="btn-icon" onClick={() => handleSyncEmails(importantOnly)} disabled={syncingEmails} title="Sync IMAP">
-                <RefreshCw size={14} />
+              <button
+                className="btn"
+                style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                onClick={() => handleSyncEmails(importantOnly)}
+                disabled={syncingEmails}
+                title="Sync IMAP"
+              >
+                <RefreshCw size={13} />
+                {syncingEmails ? 'Syncing...' : 'Sync'}
               </button>
             </div>
           </div>
@@ -1412,6 +1427,11 @@ export default function App() {
                   <div className="item-main">
                     <div className="item-title" style={{ textDecoration: 'none' }}>{em.subject}</div>
                     <div className="item-meta">
+                      {em.account_email && (
+                        <span className="badge green">
+                          {accountLabelByEmail[em.account_email] || em.account_email}
+                        </span>
+                      )}
                       <span className="badge">{em.folder || 'INBOX'}</span>
                       <span className="badge warn">{em.category || 'mail'}</span>
                       <span>{em.sender}</span>
