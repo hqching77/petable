@@ -61,27 +61,97 @@ def _extract_snippet(msg: email.message.Message) -> str:
     return body[:500]
 
 
-def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[dict[str, Any]], str | None]:
-    items: list[dict[str, Any]] = []
+_FOLDERS_CACHE: dict[str, list[str]] = {}
+
+
+def _parse_imap_list_line(line: bytes) -> str | None:
+    text = line.decode("utf-8", errors="replace")
+    if "\\Noselect" in text:
+        return None
+    m = re.search(r'"([^"]+)"\s*$', text)
+    if m:
+        return m.group(1).strip()
+    parts = text.split()
+    return parts[-1].strip('"') if parts else None
+
+
+def _list_account_folders(account: dict[str, Any]) -> list[str]:
     try:
         mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
         mail.login(account["username"], account["password"])
+        status, data = mail.list()
+        mail.logout()
+        if status != "OK" or not data:
+            return []
+        folders = []
+        for raw in data:
+            if isinstance(raw, bytes):
+                name = _parse_imap_list_line(raw)
+                if name and name not in folders:
+                    folders.append(name)
+        _FOLDERS_CACHE[account["email"]] = folders
+        return folders
+    except Exception:
+        return _FOLDERS_CACHE.get(account["email"], [])
+
+
+async def get_all_email_folders() -> dict[str, list[str]]:
+    with get_db() as conn:
+        accounts = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM email_accounts WHERE enabled = 1 ORDER BY id ASC").fetchall()
+        ]
+    result: dict[str, list[str]] = {}
+    for acc in accounts:
+        cached = _FOLDERS_CACHE.get(acc["email"])
+        if cached is not None:
+            result[acc["email"]] = cached
+        else:
+            result[acc["email"]] = await asyncio.to_thread(_list_account_folders, acc)
+    return result
+
+
+def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[dict[str, Any]], set[str], dict[str, bool], list[str], str | None]:
+    items: list[dict[str, Any]] = []
+    inbox_uid_keys: set[str] = set()
+    seen_map: dict[str, bool] = {}
+    folders: list[str] = []
+    try:
+        mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
+        mail.login(account["username"], account["password"])
+        # Fetch real folders
+        st_l, list_data = mail.list()
+        if st_l == "OK" and list_data:
+            for raw in list_data:
+                if isinstance(raw, bytes):
+                    fname = _parse_imap_list_line(raw)
+                    if fname and fname not in folders:
+                        folders.append(fname)
+            _FOLDERS_CACHE[account["email"]] = folders
+
         mail.select("INBOX", readonly=True)
         status, data = mail.uid("search", None, "ALL")
         if status != "OK" or not data or not data[0]:
             mail.logout()
-            return [], None
+            return [], inbox_uid_keys, seen_map, folders, None
 
-        uids = data[0].split()[-limit:]
+        all_uids = data[0].split()
+        for u in all_uids:
+            inbox_uid_keys.add(f"{account['email']}::{u.decode('ascii', errors='ignore')}")
+
+        uids = all_uids[-limit:]
         for uid_bytes in reversed(uids):
             uid = uid_bytes.decode("ascii", errors="ignore")
             uid_key = f"{account['email']}::{uid}"
-            status_f, msg_data = mail.uid("fetch", uid_bytes, "(RFC822)")
+            status_f, msg_data = mail.uid("fetch", uid_bytes, "(FLAGS RFC822)")
             if status_f != "OK" or not msg_data or not msg_data[0]:
                 continue
-            raw_bytes = msg_data[0][1]
+            meta_bytes = msg_data[0][0] if isinstance(msg_data[0], tuple) else b""
+            raw_bytes = msg_data[0][1] if isinstance(msg_data[0], tuple) else None
             if not isinstance(raw_bytes, bytes):
                 continue
+            is_seen = b"\\Seen" in meta_bytes
+            seen_map[uid_key] = is_seen
             msg = email.message_from_bytes(raw_bytes)
             sender = _decode_mime(msg.get("From"))
             subject = _decode_mime(msg.get("Subject")) or "(No Subject)"
@@ -101,12 +171,13 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
                     "subject": subject,
                     "date": iso_date,
                     "snippet": snippet,
+                    "is_read": 1 if is_seen else 0,
                 }
             )
         mail.logout()
-        return items, None
+        return items, inbox_uid_keys, seen_map, folders, None
     except Exception as exc:
-        return [], f"{account['email']}: {exc}"
+        return [], inbox_uid_keys, seen_map, folders, f"{account['email']}: {exc}"
 
 
 def test_imap_connection(imap_host: str, imap_port: int, username: str, password: str) -> dict[str, Any]:
@@ -138,21 +209,34 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
     new_count = 0
 
     for acc in accounts:
-        raw_items, err = await asyncio.to_thread(_fetch_account_raw, acc, limit_per_account)
+        raw_items, inbox_uid_keys, seen_map, folders, err = await asyncio.to_thread(_fetch_account_raw, acc, limit_per_account)
         if err:
             errors.append(err)
             continue
 
+        # Sync back changes made in original mailbox (read flags + removed/moved out of INBOX)
+        with get_db() as conn:
+            for ukey, is_seen in seen_map.items():
+                conn.execute("UPDATE email_cache SET is_read = ? WHERE uid_key = ?", (1 if is_seen else 0, ukey))
+            cached_inbox = conn.execute(
+                "SELECT uid_key FROM email_cache WHERE account_email = ? AND folder = 'INBOX'",
+                (acc["email"],),
+            ).fetchall()
+            for row in cached_inbox:
+                if row["uid_key"] not in inbox_uid_keys:
+                    conn.execute("DELETE FROM email_cache WHERE uid_key = ?", (row["uid_key"],))
+                    existing_keys.discard(row["uid_key"])
+
         for item in raw_items:
             if item["uid_key"] in existing_keys:
                 continue
-            verdict = await classify_email(item["sender"], item["subject"], item["snippet"])
+            verdict = await classify_email(item["sender"], item["subject"], item["snippet"], folders)
             with get_db() as conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO email_cache
                     (uid_key, account_email, sender, subject, date, snippet, is_important, summary, category, folder, recommended_folder, is_read)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'INBOX', ?, 0)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'INBOX', ?, ?)
                     """,
                     (
                         item["uid_key"],
@@ -164,7 +248,8 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                         1 if verdict["is_important"] else 0,
                         verdict["summary"],
                         verdict["category"],
-                        verdict.get("recommended_folder") or "Archive",
+                        verdict.get("recommended_folder"),
+                        item.get("is_read", 0),
                     ),
                 )
             existing_keys.add(item["uid_key"])
@@ -191,13 +276,8 @@ def _move_folder_imap(account: dict[str, Any], src_folder: str, uid: str, target
     try:
         mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
         mail.login(account["username"], account["password"])
-        # Ensure target folder exists (ignore if already exists)
-        try:
-            mail.create(target_folder)
-        except Exception:
-            pass
         mail.select(src_folder or "INBOX", readonly=False)
-        status, _ = mail.uid("copy", uid, target_folder)
+        status, _ = mail.uid("copy", uid, f'"{target_folder}"')
         if status != "OK":
             mail.logout()
             return False, f"IMAP copy to '{target_folder}' failed ({status})"

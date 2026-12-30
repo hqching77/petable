@@ -65,9 +65,21 @@ async def _call_llm(prompt: str) -> dict[str, Any] | None:
     return None
 
 
-async def classify_email(sender: str, subject: str, snippet: str) -> dict[str, Any]:
+async def classify_email(
+    sender: str,
+    subject: str,
+    snippet: str,
+    available_folders: list[str] | None = None,
+) -> dict[str, Any]:
+    folders_list = [f for f in (available_folders or []) if f and f.upper() != "INBOX"]
+    folder_instruction = (
+        f'Choose "recommended_folder" STRICTLY from this exact list of the user\'s existing folders: {json.dumps(folders_list, ensure_ascii=False)} (or null if none fit).'
+        if folders_list
+        else 'Set "recommended_folder" to null (no custom folders available).'
+    )
     prompt = f"""You are an executive assistant filtering emails for a university student's tablet dashboard.
 Decide if this email is IMPORTANT (personal message, professor/course notice, deadline, security/verification, bill/receipt, interview, research) or an AD/PROMOTION/NEWSLETTER/SPAM.
+{folder_instruction}
 
 Sender: {sender}
 Subject: {subject}
@@ -77,35 +89,28 @@ Return strict JSON:
 {{
   "is_important": true or false,
   "category": "academic" | "personal" | "security" | "finance" | "ad" | "newsletter" | "other",
-  "recommended_folder": "Academic" | "Personal" | "Security" | "Finance" | "Archive" | "Newsletters",
+  "recommended_folder": one exact folder name from the list above or null,
   "summary": "concise 1-sentence summary in the same language as the email (max 100 chars)"
 }}"""
     result = await _call_llm(prompt)
     if result and "is_important" in result:
+        rec = result.get("recommended_folder")
+        if rec not in folders_list:
+            rec = None
         return {
             "is_important": bool(result.get("is_important", False)),
             "category": str(result.get("category", "other")),
-            "recommended_folder": str(result.get("recommended_folder") or "Archive")[:40],
+            "recommended_folder": rec,
             "summary": str(result.get("summary", subject))[:140],
         }
 
     # Rule-based fallback when no LLM API key is configured
     combined = f"{sender} {subject} {snippet}".lower()
     is_ad = any(kw in combined for kw in AD_KEYWORDS)
-    if is_ad:
-        rec_folder = "Newsletters"
-    elif any(k in combined for k in ("tsinghua", "course", "homework", "exam", "professor", "课程", "作业", "考试")):
-        rec_folder = "Academic"
-    elif any(k in combined for k in ("invoice", "receipt", "payment", "bill", "账单", "发票")):
-        rec_folder = "Finance"
-    elif any(k in combined for k in ("verify", "code", "login", "security", "验证码", "安全")):
-        rec_folder = "Security"
-    else:
-        rec_folder = "Archive"
     return {
         "is_important": not is_ad,
         "category": "ad" if is_ad else "other",
-        "recommended_folder": rec_folder,
+        "recommended_folder": None,
         "summary": subject[:120] if subject else snippet[:120],
     }
 

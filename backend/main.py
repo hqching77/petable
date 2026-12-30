@@ -16,6 +16,7 @@ load_dotenv(Path(__file__).parent / ".env")
 from db import get_db, init_db  # noqa: E402
 from services.ai_status_service import get_ai_status, update_remote_ai_status  # noqa: E402
 from services.email_service import (  # noqa: E402
+    get_all_email_folders,
     get_cached_emails,
     mark_email_read,
     move_email_to_folder,
@@ -435,6 +436,11 @@ async def test_saved_email_account(account_id: int):
 @app.get("/api/emails")
 def list_emails(important_only: bool = True):
     return {"emails": get_cached_emails(important_only=important_only)}
+
+
+@app.get("/api/emails/folders")
+async def list_email_folders():
+    return {"folders": await get_all_email_folders()}
 
 
 @app.post("/api/emails/sync")

@@ -302,6 +302,7 @@ export default function App() {
   const hwItemRefs = useRef(new Map());
 
   const [emails, setEmails] = useState([]);
+  const [emailFolders, setEmailFolders] = useState({});
   const [importantOnly, setImportantOnly] = useState(true);
   const [syncingEmails, setSyncingEmails] = useState(false);
   const [emailSyncErrors, setEmailSyncErrors] = useState([]);
@@ -453,6 +454,7 @@ export default function App() {
 
   useEffect(() => {
     api.getEmails(importantOnly).then((r) => setEmails(r.emails || [])).catch(() => {});
+    api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
   }, [importantOnly]);
 
   const handleSyncEmails = async () => {
@@ -465,6 +467,7 @@ export default function App() {
       }
       const res = await api.getEmails(importantOnly);
       setEmails(res.emails || []);
+      api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
     } catch (err) {
       setEmailSyncErrors([err.message]);
     } finally {
@@ -1428,12 +1431,11 @@ export default function App() {
                         }}
                       >
                         <option value="">Move to...</option>
-                        <option value="Academic">Academic</option>
-                        <option value="Personal">Personal</option>
-                        <option value="Finance">Finance</option>
-                        <option value="Security">Security</option>
-                        <option value="Archive">Archive</option>
-                        <option value="Newsletters">Newsletters</option>
+                        {(emailFolders[em.account_email] || [])
+                          .filter((f) => f !== (em.folder || 'INBOX'))
+                          .map((f) => (
+                            <option key={f} value={f}>{f}</option>
+                          ))}
                       </select>
                     </div>
                   </div>
@@ -1880,12 +1882,11 @@ export default function App() {
                 }}
               >
                 <option value="">Move to folder...</option>
-                <option value="Academic">Academic</option>
-                <option value="Personal">Personal</option>
-                <option value="Finance">Finance</option>
-                <option value="Security">Security</option>
-                <option value="Archive">Archive</option>
-                <option value="Newsletters">Newsletters</option>
+                {(emailFolders[selectedEmail.account_email] || [])
+                  .filter((f) => f !== (selectedEmail.folder || 'INBOX'))
+                  .map((f) => (
+                    <option key={f} value={f}>{f}</option>
+                  ))}
               </select>
             </div>
           </div>
