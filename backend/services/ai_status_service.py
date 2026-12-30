@@ -27,6 +27,7 @@ def _first_sentence(text: str | None) -> str:
     cleaned = _clean_reply_text(text)
     if not cleaned:
         return ""
+    cleaned = re.sub(r"[*`#]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     m = re.match(r"^(.+?[.!?。！？])(?:\s|$)", cleaned)
     if m and len(m.group(1)) >= 6:
