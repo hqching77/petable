@@ -13,10 +13,21 @@ _REMOTE_UPDATED_AT: float = 0.0
 _REMOTE_TTL_SECONDS = 120.0
 
 
-def _first_sentence(text: str | None) -> str:
+def _clean_reply_text(text: str | None) -> str:
     if not text:
         return ""
-    cleaned = re.sub(r"\s+", " ", text).strip()
+    # Replace markdown file links [App.jsx](file:///C:/...) with just App.jsx
+    cleaned = re.sub(r"\[([^\]]+)\]\(file:///[^)]+\)", r"\1", text)
+    # Strip any remaining raw file:/// paths
+    cleaned = re.sub(r"file:///[^\s\)\]]+", "", cleaned)
+    return cleaned.strip()
+
+
+def _first_sentence(text: str | None) -> str:
+    cleaned = _clean_reply_text(text)
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
     m = re.match(r"^(.+?[.!?。！？])(?:\s|$)", cleaned)
     if m and len(m.group(1)) >= 6:
         return m.group(1)[:140]
@@ -148,7 +159,7 @@ def _collect_codex_sessions(codex_dir: Path, is_running: bool) -> list[dict[str,
                 "status": _status_from_activity(mtime, is_running),
                 "last_active": datetime.fromtimestamp(mtime).isoformat(timespec="minutes"),
                 "summary": _first_sentence(last_reply) or "Active Codex session",
-                "full_reply": last_reply or "No assistant reply recorded yet.",
+                "full_reply": _clean_reply_text(last_reply) or "No assistant reply recorded yet.",
             }
         )
     return sessions
@@ -273,7 +284,7 @@ def _collect_agy_sessions(agy_dir: Path, is_running: bool) -> list[dict[str, Any
                 "status": _status_from_activity(mtime, is_running),
                 "last_active": datetime.fromtimestamp(mtime).isoformat(timespec="minutes"),
                 "summary": _first_sentence(last_reply) or "Active Antigravity session",
-                "full_reply": last_reply or "No assistant reply recorded yet.",
+                "full_reply": _clean_reply_text(last_reply) or "No assistant reply recorded yet.",
             }
         )
     return sessions

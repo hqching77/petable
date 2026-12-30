@@ -331,6 +331,7 @@ export default function App() {
   const [newHw, setNewHw] = useState({ course: '', title: '', deadline: '' });
 
   const [showVoice, setShowVoice] = useState(false);
+  const [selectedEmail, setSelectedEmail] = useState(null);
   const [selectedSession, setSelectedSession] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -1340,7 +1341,15 @@ export default function App() {
             )}
             {emails.length ? (
               emails.map((em) => (
-                <div className={`list-item ${em.is_read ? 'done' : ''}`} key={em.uid_key}>
+                <div
+                  className={`list-item ${em.is_read ? 'done' : ''}`}
+                  key={em.uid_key}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => {
+                    setSelectedEmail(em);
+                    if (!em.is_read) handleMarkEmailRead(em);
+                  }}
+                >
                   <div className="item-main">
                     <div className="item-title" style={{ textDecoration: 'none' }}>{em.subject}</div>
                     <div className="item-meta">
@@ -1349,7 +1358,11 @@ export default function App() {
                       <span>{em.sender}</span>
                     </div>
                     {em.summary && <div className="item-meta">{em.summary}</div>}
-                    <div className="item-meta" style={{ marginTop: 6, alignItems: 'center' }}>
+                    <div
+                      className="item-meta"
+                      style={{ marginTop: 6, alignItems: 'center' }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       {!em.is_read && (
                         <button
                           className="btn"
@@ -1428,6 +1441,14 @@ export default function App() {
                 value={newTodo}
                 onChange={(e) => setNewTodo(e.target.value)}
               />
+              <button
+                className="btn"
+                type="button"
+                onClick={() => setShowVoice(true)}
+                title="Voice add todo"
+              >
+                <Mic size={16} />
+              </button>
               <button className="btn btn-primary" type="submit">
                 <Plus size={16} />
               </button>
@@ -1773,6 +1794,66 @@ export default function App() {
       {/* AI Session Detail & Reply Modal */}
       {selectedSession && (
         <SessionModal session={selectedSession} onClose={() => setSelectedSession(null)} />
+      )}
+
+      {selectedEmail && (
+        <div className="modal-backdrop" onClick={() => setSelectedEmail(null)}>
+          <div className="modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <strong>{selectedEmail.subject}</strong>
+                <div className="item-meta">
+                  <span className="badge">{selectedEmail.folder || 'INBOX'}</span>
+                  <span className="badge warn">{selectedEmail.category || 'mail'}</span>
+                  <span>{selectedEmail.sender}</span>
+                  {selectedEmail.date && <span>{selectedEmail.date}</span>}
+                </div>
+              </div>
+              <button className="btn-icon" onClick={() => setSelectedEmail(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            {selectedEmail.summary && (
+              <div className="item-meta" style={{ marginBottom: 8 }}>
+                <strong>AI Summary:</strong> {selectedEmail.summary}
+              </div>
+            )}
+            <div className="reply-box">{selectedEmail.snippet || 'No message body cached.'}</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              {selectedEmail.recommended_folder && (
+                <button
+                  className="btn btn-primary"
+                  disabled={emailActionBusy === selectedEmail.uid_key}
+                  onClick={async () => {
+                    await handleMoveEmail(selectedEmail, selectedEmail.recommended_folder);
+                    setSelectedEmail((prev) => prev ? { ...prev, folder: selectedEmail.recommended_folder, is_read: 1 } : null);
+                  }}
+                >
+                  Move → {selectedEmail.recommended_folder}
+                </button>
+              )}
+              <select
+                style={{ width: 'auto' }}
+                value=""
+                disabled={emailActionBusy === selectedEmail.uid_key}
+                onChange={async (e) => {
+                  const target = e.target.value;
+                  if (!target) return;
+                  await handleMoveEmail(selectedEmail, target);
+                  setSelectedEmail((prev) => prev ? { ...prev, folder: target, is_read: 1 } : null);
+                }}
+              >
+                <option value="">Move to folder...</option>
+                <option value="Academic">Academic</option>
+                <option value="Personal">Personal</option>
+                <option value="Finance">Finance</option>
+                <option value="Security">Security</option>
+                <option value="Archive">Archive</option>
+                <option value="Newsletters">Newsletters</option>
+              </select>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Voice Modal */}
