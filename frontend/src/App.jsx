@@ -213,6 +213,9 @@ export default function App() {
   const [emails, setEmails] = useState([]);
   const [importantOnly, setImportantOnly] = useState(true);
   const [syncingEmails, setSyncingEmails] = useState(false);
+  const [emailSyncErrors, setEmailSyncErrors] = useState([]);
+  const [accountTestMsg, setAccountTestMsg] = useState(null);
+  const [testingAccount, setTestingAccount] = useState(false);
 
   // Todos state
   const [todos, setTodos] = useState([]);
@@ -296,10 +299,16 @@ export default function App() {
 
   const handleSyncEmails = async () => {
     setSyncingEmails(true);
+    setEmailSyncErrors([]);
     try {
-      await api.syncEmails();
+      const syncRes = await api.syncEmails();
+      if (syncRes.errors?.length) {
+        setEmailSyncErrors(syncRes.errors);
+      }
       const res = await api.getEmails(importantOnly);
       setEmails(res.emails || []);
+    } catch (err) {
+      setEmailSyncErrors([err.message]);
     } finally {
       setSyncingEmails(false);
     }
@@ -612,12 +621,48 @@ export default function App() {
   const openSettings = async () => {
     setShowSettings(true);
     setUpdateMsg('');
+    setAccountTestMsg(null);
     const [accRes, updRes] = await Promise.allSettled([
       api.getEmailAccounts(),
       api.getUpdateStatus(),
     ]);
     if (accRes.status === 'fulfilled') setAccounts(accRes.value.accounts || []);
     if (updRes.status === 'fulfilled') setUpdateInfo(updRes.value);
+  };
+
+  const handleTestNewAccount = async () => {
+    if (!newAccount.imap_host || !newAccount.username || !newAccount.password) {
+      setAccountTestMsg({ ok: false, text: 'Fill in IMAP Host, Username, and Password first.' });
+      return;
+    }
+    setTestingAccount(true);
+    setAccountTestMsg(null);
+    try {
+      const res = await api.testEmailAccount({
+        ...newAccount,
+        label: newAccount.label || 'test',
+        email: newAccount.email || newAccount.username,
+        imap_port: Number(newAccount.imap_port) || 993,
+      });
+      setAccountTestMsg({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setAccountTestMsg({ ok: false, text: err.message });
+    } finally {
+      setTestingAccount(false);
+    }
+  };
+
+  const handleTestSavedAccount = async (acc) => {
+    setTestingAccount(true);
+    setAccountTestMsg(null);
+    try {
+      const res = await api.testSavedEmailAccount(acc.id);
+      setAccountTestMsg({ ok: res.ok, text: `${acc.email}: ${res.message}` });
+    } catch (err) {
+      setAccountTestMsg({ ok: false, text: `${acc.email}: ${err.message}` });
+    } finally {
+      setTestingAccount(false);
+    }
   };
 
   const handleTriggerUpdate = async () => {
@@ -1138,6 +1183,13 @@ export default function App() {
             </div>
           </div>
           <div className="card-body">
+            {emailSyncErrors.length > 0 && (
+              <div className="error-box">
+                {emailSyncErrors.map((err, i) => (
+                  <div key={i}>{err}</div>
+                ))}
+              </div>
+            )}
             {emails.length ? (
               emails.map((em) => (
                 <div className="list-item" key={em.uid_key}>
@@ -1567,8 +1619,29 @@ export default function App() {
                   onChange={(e) => setNewAccount({ ...newAccount, password: e.target.value })}
                   required
                 />
-                <button className="btn btn-primary" type="submit">Add Account</button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button className="btn btn-primary" type="submit" style={{ flex: 1 }}>
+                    Add Account
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={handleTestNewAccount}
+                    disabled={testingAccount}
+                  >
+                    {testingAccount ? 'Testing...' : 'Test Connection'}
+                  </button>
+                </div>
               </form>
+
+              {accountTestMsg && (
+                <div
+                  className={accountTestMsg.ok ? 'badge green' : 'error-box'}
+                  style={{ display: 'block', marginBottom: 10, padding: '8px 10px', borderRadius: 9 }}
+                >
+                  {accountTestMsg.text}
+                </div>
+              )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {accounts.map((a) => (
@@ -1577,6 +1650,14 @@ export default function App() {
                       <div className="item-title">{a.label} ({a.email})</div>
                       <div className="item-meta">{a.imap_host}:{a.imap_port}</div>
                     </div>
+                    <button
+                      className="btn"
+                      style={{ padding: '4px 9px', fontSize: '0.76rem' }}
+                      onClick={() => handleTestSavedAccount(a)}
+                      disabled={testingAccount}
+                    >
+                      Test
+                    </button>
                     <button className="btn-icon" onClick={() => handleDeleteAccount(a.id)}>
                       <Trash2 size={15} />
                     </button>

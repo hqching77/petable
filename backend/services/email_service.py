@@ -109,6 +109,18 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
         return [], f"{account['email']}: {exc}"
 
 
+def test_imap_connection(imap_host: str, imap_port: int, username: str, password: str) -> dict[str, Any]:
+    try:
+        mail = imaplib.IMAP4_SSL(imap_host.strip(), int(imap_port), timeout=15)
+        mail.login(username.strip(), password)
+        status, data = mail.select("INBOX", readonly=True)
+        msg_count = int(data[0]) if status == "OK" and data and data[0] else 0
+        mail.logout()
+        return {"ok": True, "message": f"Connected! INBOX has {msg_count} messages."}
+    except Exception as exc:
+        return {"ok": False, "message": str(exc)}
+
+
 async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
     with get_db() as conn:
         accounts = [

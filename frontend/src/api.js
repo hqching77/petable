@@ -60,6 +60,10 @@ export const api = {
     request('/api/email/accounts', { method: 'POST', body: JSON.stringify(data) }),
   deleteEmailAccount: (id) =>
     request(`/api/email/accounts/${id}`, { method: 'DELETE' }),
+  testEmailAccount: (data) =>
+    request('/api/email/accounts/test', { method: 'POST', body: JSON.stringify(data) }),
+  testSavedEmailAccount: (id) =>
+    request(`/api/email/accounts/${id}/test`, { method: 'POST' }),
 
   // Todos
   getTodos: () => request('/api/todos'),

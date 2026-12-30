@@ -15,7 +15,7 @@ load_dotenv(Path(__file__).parent / ".env")
 
 from db import get_db, init_db  # noqa: E402
 from services.ai_status_service import get_ai_status, update_remote_ai_status  # noqa: E402
-from services.email_service import get_cached_emails, sync_emails  # noqa: E402
+from services.email_service import get_cached_emails, sync_emails, test_imap_connection  # noqa: E402
 from services.llm import parse_voice_command  # noqa: E402
 from services.xuetang_service import get_notice_detail, get_today_courses, get_xuetang_overview  # noqa: E402
 
@@ -375,6 +375,27 @@ def delete_email_account(account_id: int):
     with get_db() as conn:
         conn.execute("DELETE FROM email_accounts WHERE id = ?", (account_id,))
     return {"ok": True}
+
+
+@app.post("/api/email/accounts/test")
+async def test_new_email_account(body: EmailAccountCreate):
+    import asyncio
+    return await asyncio.to_thread(
+        test_imap_connection, body.imap_host, body.imap_port, body.username, body.password
+    )
+
+
+@app.post("/api/email/accounts/{account_id}/test")
+async def test_saved_email_account(account_id: int):
+    import asyncio
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM email_accounts WHERE id = ?", (account_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Account not found")
+        acc = dict(row)
+    return await asyncio.to_thread(
+        test_imap_connection, acc["imap_host"], acc["imap_port"], acc["username"], acc["password"]
+    )
 
 
 @app.get("/api/emails")
