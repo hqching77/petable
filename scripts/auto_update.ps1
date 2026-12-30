@@ -31,7 +31,7 @@ if (-not $remote) {
 }
 
 # Fetch latest from origin
-git fetch origin --prune 2>&1 | Out-Null
+git fetch --quiet origin --prune
 if ($LASTEXITCODE -ne 0) {
     Log "git fetch failed (exit $LASTEXITCODE)."
     exit $LASTEXITCODE
@@ -46,20 +46,33 @@ if (-not $remoteHash) {
     exit 0
 }
 
-if ($localHash -eq $remoteHash) {
+$deployedFile = Join-Path $PSScriptRoot "deployed_revision.log"
+$deployedHash = Get-Content -LiteralPath $deployedFile -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($localHash -eq $remoteHash -and $deployedHash -eq $localHash) {
     if ($LogUpToDate) {
         Log "Already up to date on origin/${branch} ($($localHash.Substring(0,7)))."
     }
     exit 0
 }
 
-Log "Update detected on origin/${branch}: $($localHash.Substring(0,7)) -> $($remoteHash.Substring(0,7))"
-$changed = @(git diff --name-only "$localHash..$remoteHash")
+if ($localHash -ne $remoteHash) {
+    Log "Update detected on origin/${branch}: $($localHash.Substring(0,7)) -> $($remoteHash.Substring(0,7))"
+    # Fetch already resolved the desired revision. Avoid a second network request
+    # and Windows PowerShell treating Git's progress on stderr as a fatal error.
+    git merge --quiet --ff-only $remoteHash
+    if ($LASTEXITCODE -ne 0) {
+        Log "Fast-forward failed; manual intervention needed."
+        exit $LASTEXITCODE
+    }
+} else {
+    Log "Files are current but deployment is incomplete; retrying startup."
+}
 
-git pull --ff-only origin $branch 2>&1 | ForEach-Object { Log $_ }
-if ($LASTEXITCODE -ne 0) {
-    Log "git pull --ff-only failed; manual intervention needed."
-    exit $LASTEXITCODE
+$changed = @()
+if ($deployedHash -match '^[0-9a-f]{40}$') {
+    $changed = @(git diff --name-only "$deployedHash..$remoteHash")
+} elseif ($localHash -ne $remoteHash) {
+    $changed = @(git diff --name-only "$localHash..$remoteHash")
 }
 
 # Update Python dependencies if requirements.txt changed
@@ -69,7 +82,8 @@ if ($changed | Where-Object { $_ -like "backend/requirements.txt" }) {
 }
 
 # Rebuild frontend if anything under frontend/ changed
-if ($changed | Where-Object { $_ -like "frontend/*" }) {
+if (($changed | Where-Object { $_ -like "frontend/*" }) -and
+    -not ($changed | Where-Object { $_ -like "frontend/dist/assets/*.js" })) {
     Push-Location (Join-Path $Root "frontend")
     try {
         if ($changed | Where-Object { $_ -match "^frontend/package(-lock)?\.json$" }) {
@@ -77,7 +91,8 @@ if ($changed | Where-Object { $_ -like "frontend/*" }) {
             npm install 2>&1 | Out-Null
         }
         Log "Rebuilding frontend/dist..."
-        npm run build 2>&1 | Out-Null
+        npm run build | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Frontend build failed." }
     } finally {
         Pop-Location
     }
@@ -85,5 +100,17 @@ if ($changed | Where-Object { $_ -like "frontend/*" }) {
 
 # Restart petable server
 Log "Restarting petable server..."
-& (Join-Path $PSScriptRoot "start_petable.ps1") 2>&1 | ForEach-Object { Log $_ }
+& (Join-Path $PSScriptRoot "start_petable.ps1") | ForEach-Object { Log $_ }
+for ($i = 0; $i -lt 15; $i++) {
+    Start-Sleep -Seconds 1
+    try {
+        $server = Invoke-RestMethod -Uri 'http://127.0.0.1:8000/api/system/update/status' -TimeoutSec 3
+        if ($server.running_commit -eq $remoteHash) {
+            Set-Content -LiteralPath $deployedFile -Value $remoteHash -Encoding ascii
+            Log "Verified running revision $($remoteHash.Substring(0,7))."
+            break
+        }
+    } catch { continue }
+}
+if ($server.running_commit -ne $remoteHash) { throw "Server did not load the expected revision." }
 Log "Auto-update complete."

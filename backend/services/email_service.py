@@ -30,6 +30,11 @@ def _decode_mime(value: str | None) -> str:
     return "".join(out).strip()
 
 
+# Preserve quote boundaries through HTML-to-text conversion, including clients
+# that wrap the original email in a div without an "On ... wrote:" attribution.
+_QUOTE_BREAK = "\ue000"
+
+
 class _VisibleText(HTMLParser):
     """Collect text only, ignoring email styles, scripts and hidden preheaders."""
 
@@ -51,6 +56,11 @@ class _VisibleText(HTMLParser):
                                            props.get("style") or "", re.I)
         ):
             self.hidden.append(tag)
+        elif tag == "blockquote" or (props.get("id") or "").lower() in {"divrplyfwdmsg", "replysplit", "appendonsend"} or (
+            {"gmail_quote", "yahoo_quoted", "protonmail_quote", "moz-cite-prefix", "qqmail_quote"}
+            & set((props.get("class") or "").lower().split())
+        ):
+            self.parts.append("\n" + _QUOTE_BREAK + "\n")
         elif tag in self.blocks:
             self.parts.append("\n")
         elif tag in ("td", "th"):
@@ -71,6 +81,65 @@ class _VisibleText(HTMLParser):
             self.parts.append(data)
 
 
+_QUOTE_HEADER = re.compile(
+    r"^(?:On .{1,500} wrote\s*[:：]|.{1,400}(?:写道|寫道|写信道)\s*[:：]|"
+    r"[-_]{2,}\s*(?:original message|原始邮件|原始郵件|邮件原文|原邮件|回复邮件)\s*[-_]{2,})$",
+    re.I,
+)
+_QUOTE_FROM = re.compile(r"^(?:from|发件人|寄件者|发信人)\s*[:：]", re.I)
+_QUOTE_META = re.compile(r"^(?:to|sent|date|cc|subject|收件人|抄送|发送时间|日期|主题|主旨|寄件日期)\s*[:：]", re.I)
+
+
+def _split_reply(text: str, account: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Keep the current reply separate from attributed and nested quoted messages."""
+    lines = text.splitlines()
+    own_addresses = {
+        address.strip().casefold() for address in ((account or {}).get("email"), (account or {}).get("username"))
+        if address and "@" in address
+    }
+    parts = []
+    body: list[str] = []
+    header = ""
+    quoted = False
+
+    def finish():
+        if not body:
+            return
+        addresses = {a.casefold() for a in re.findall(r"[\w.+%-]+@[\w.-]+\.[a-zA-Z]{2,}", header)}
+        parts.append({"body": "\n".join(body), "header": header, "from_me": bool(own_addresses & addresses)})
+        body.clear()
+
+    reply = ""
+    for i, raw in enumerate(lines):
+        line = re.sub(r"^(?:\s*>\s*)+", "", raw).strip()
+        if not line:
+            continue
+        is_sender = _QUOTE_FROM.match(line) and (quoted or any(
+            _QUOTE_META.match(field.lstrip("> ")) for field in lines[i + 1:i + 5]
+        ))
+        boundary = line == _QUOTE_BREAK or _QUOTE_HEADER.fullmatch(line) or is_sender
+        if boundary or (not quoted and raw.lstrip().startswith(">")):
+            if not quoted:
+                reply = "\n".join(body)
+                body.clear()
+                quoted = True
+            elif body:
+                finish()
+                header = ""
+            if boundary:
+                if line != _QUOTE_BREAK and (is_sender or not line.startswith(("-", "_"))):
+                    header = line
+                continue
+        if quoted and not body and (_QUOTE_META.match(line) or re.fullmatch(r"[-_]{4,}", line)):
+            continue
+        body.append(line)
+    if quoted:
+        finish()
+    else:
+        reply = "\n".join(body)
+    return {"body": reply, "quoted": parts}
+
+
 def _preview_text(body: str, html: bool = False, limit: int = 500) -> str:
     if html or re.search(r"<(?:html|head|style|body|table|div|p|script|span|br|a)\b", body, re.I):
         parser = _VisibleText()
@@ -86,7 +155,8 @@ def _preview_text(body: str, html: bool = False, limit: int = 500) -> str:
                  r"[\w.#*-]+\s*\{\s*[-\w]+\s*:|(?:^|;)\s*(?:font-size|line-height|display|padding|margin)\s*:", body, re.I):
         return ""
     if limit <= 500:
-        return " ".join(body.split())[:limit]
+        primary = _split_reply(body)["body"]
+        return " ".join(primary.split())[:limit]
     lines = (" ".join(line.split()) for line in body.splitlines())
     return "\n".join(line for line in lines if line)[:limit]
 
@@ -382,11 +452,13 @@ async def get_email_preview(uid_key: str) -> dict[str, Any]:
     try:
         body = await asyncio.to_thread(_read_preview, dict(row), uid)
     except (OSError, imaplib.IMAP4.error, RuntimeError, ValueError):
-        return {"body": _preview_text(row["snippet"] or ""), "error": "Could not load the latest preview."}
+        return {"body": _preview_text(row["snippet"] or ""), "quoted": [], "error": "Could not load the latest preview."}
+    preview = _split_reply(body, dict(row))
     if body:
         with get_db() as conn:
-            conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?", (" ".join(body.split())[:500], uid_key))
-    return {"body": body}
+            conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?",
+                         (" ".join(preview["body"].split())[:500], uid_key))
+    return preview
 
 
 def _mark_read_imap(account: dict[str, Any], folder: str, uid: str) -> tuple[bool, str]:

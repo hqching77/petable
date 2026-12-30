@@ -12,6 +12,37 @@ from services import email_service, llm
 
 
 class MailTests(unittest.IsolatedAsyncioTestCase):
+    def test_split_gmail_reply_and_nested_history(self):
+        msg = EmailMessage()
+        msg.set_content("""
+            <p>Yes, 3pm works.</p>
+            <div class="gmail_quote"><div class="gmail_attr">On Wed, Alex &lt;me@example.com&gt; wrote:</div>
+            <blockquote>Can we meet at 3?
+            <div class="gmail_quote">On Tue, Lee &lt;lee@example.com&gt; wrote:
+            <blockquote>Please arrange a time.</blockquote></div></blockquote></div>
+        """, subtype="html")
+        self.assertEqual(email_service._extract_snippet(msg), "Yes, 3pm works.")
+        text = email_service._extract_snippet(msg, limit=12000)
+        result = email_service._split_reply(text, {"email": "Me@example.com"})
+        self.assertEqual(result["body"], "Yes, 3pm works.")
+        self.assertEqual([(m["from_me"], m["body"]) for m in result["quoted"]],
+                         [(True, "Can we meet at 3?"), (False, "Please arrange a time.")])
+
+    def test_split_thu_original_and_plaintext_quotes(self):
+        text = ("周四下午可以。\n-----原始邮件-----\n发件人：小王 <me@thu.edu.cn>\n"
+                "发送时间：周三 16:00\n收件人：老师\n主题：预约\n老师您好，周四有空吗？")
+        result = email_service._split_reply(text, {"email": "me@thu.edu.cn"})
+        self.assertEqual(result["body"], "周四下午可以。")
+        self.assertTrue(result["quoted"][0]["from_me"])
+        self.assertEqual(result["quoted"][0]["body"], "老师您好，周四有空吗？")
+        reply = email_service._split_reply("OK\nOn Tue, Me <me@example.com> wrote:\n> Hi\n> Hello",
+                                           {"email": "me@example.com"})
+        self.assertEqual(reply["quoted"][0]["body"], "Hi\nHello")
+        self.assertTrue(reply["quoted"][0]["from_me"])
+        anonymous = email_service._split_reply("Yes\n> Are you free?")
+        self.assertFalse(anonymous["quoted"][0]["from_me"])
+        self.assertEqual(email_service._split_reply("Plain message.")["quoted"], [])
+
     def test_html_preview_and_legacy_css(self):
         message = EmailMessage()
         message.set_content("""

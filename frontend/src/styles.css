@@ -458,6 +458,34 @@ button:active {
   font-size: 0.94rem;
 }
 
+.mail-reply-label {
+  color: #91ceff;
+  font-size: 0.76rem;
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+
+.mail-quote {
+  margin-top: 18px;
+  padding-left: 13px;
+  border-left: 2px solid var(--border);
+  color: #b8c6da;
+}
+
+.mail-quote.mine {
+  border-color: #79c7b6;
+}
+
+.mail-quote.mine .mail-reply-label {
+  color: #83ddc5;
+}
+
+.mail-attribution {
+  margin-bottom: 7px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
 .mail-actions {
   display: flex;
   flex-wrap: wrap;

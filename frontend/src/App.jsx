@@ -1434,7 +1434,7 @@ export default function App() {
                 className={`tab ${importantOnly ? 'active' : ''}`}
                 onClick={() => showEmails(true)}
               >
-                Important ({emailCounts.important})
+                Important
               </button>
               <button
                 className={`tab ${!importantOnly ? 'active' : ''}`}
@@ -1874,9 +1874,23 @@ export default function App() {
                 <X size={18} />
               </button>
             </div>
-            <div className="mail-body">
-              {emailPreview?.body || selectedEmail.snippet ||
-                (emailPreview ? 'No readable message text.' : 'Loading preview…')}
+            <div className="mail-body" aria-live="polite">
+              {!emailPreview ? (
+                'Loading preview…'
+              ) : (
+                <>
+                  {emailPreview.quoted?.length > 0 && <div className="mail-reply-label">Latest reply</div>}
+                  <div>{emailPreview.body || (emailPreview.quoted?.length ? 'No separate reply text.' :
+                    selectedEmail.snippet || 'No readable message text.')}</div>
+                  {emailPreview.quoted?.map((quote, index) => (
+                    <section key={index} className={quote.from_me ? 'mail-quote mine' : 'mail-quote'}>
+                      <div className="mail-reply-label">{quote.from_me ? 'Your message' : 'Earlier message'}</div>
+                      {quote.header && <div className="mail-attribution">{quote.header}</div>}
+                      <div>{quote.body}</div>
+                    </section>
+                  ))}
+                </>
+              )}
             </div>
             {emailPreview?.error && <div className="error-box">{emailPreview.error}</div>}
             {emailSyncErrors.map((error, index) => <div key={index} className="error-box">{error}</div>)}

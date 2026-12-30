@@ -578,6 +578,19 @@ async def voice_parse(body: VoiceParseRequest):
 
 
 # --- System Update (GitHub pull + rebuild + restart) ---
+def _running_commit() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent.parent,
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+_RUNNING_COMMIT = _running_commit()
+
+
 @app.get("/api/system/update/status")
 def system_update_status():
     root = Path(__file__).resolve().parent.parent
@@ -599,7 +612,8 @@ def system_update_status():
             recent_log = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
         except OSError:
             pass
-    return {"ok": True, "branch": branch, "commit": commit, "recent_log": recent_log}
+    return {"ok": True, "branch": branch, "commit": commit, "running_commit": _RUNNING_COMMIT,
+            "recent_log": recent_log}
 
 
 @app.post("/api/system/update")
