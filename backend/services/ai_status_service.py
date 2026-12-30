@@ -173,29 +173,64 @@ def _extract_project_dir(text: str) -> str:
     return ""
 
 
+def _active_agy_presence_ids(agy_dir: Path) -> set[str]:
+    """Return conversation UUIDs referenced by live presence files (modified within 5 min)."""
+    ids: set[str] = set()
+    presence_dir = agy_dir / "presence"
+    if not presence_dir.exists():
+        return ids
+    now = time.time()
+    uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+    try:
+        for p in presence_dir.iterdir():
+            try:
+                if (now - p.stat().st_mtime) > 300:
+                    continue
+                for m in uuid_re.findall(p.name):
+                    ids.add(m.lower())
+                if p.is_file() and p.stat().st_size < 65536:
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                    for m in uuid_re.findall(txt):
+                        ids.add(m.lower())
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return ids
+
+
 def _collect_agy_sessions(agy_dir: Path, is_running: bool) -> list[dict[str, Any]]:
     sessions: list[dict[str, Any]] = []
     brain_root = agy_dir / "brain"
     if not brain_root.exists():
         return sessions
 
+    active_ids = _active_agy_presence_ids(agy_dir)
+    now = time.time()
+
     try:
         tfiles = sorted(
             brain_root.rglob("transcript.jsonl"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
-        )[:5]
+        )[:10]
     except OSError:
         tfiles = []
 
     for tf in tfiles:
         try:
             mtime = tf.stat().st_mtime
+            conv_id = tf.parent.parent.parent.name if len(tf.parents) >= 3 else tf.parent.name
+            # Only show currently open AGY chats (matching active presence, or active within 15 min while running)
+            if active_ids:
+                if conv_id.lower() not in active_ids:
+                    continue
+            else:
+                if not is_running or (now - mtime) > 900:
+                    continue
             lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
-
-        conv_id = tf.parent.parent.parent.name if len(tf.parents) >= 3 else tf.parent.name
         project_dir = ""
         last_reply = ""
         first_user = ""
