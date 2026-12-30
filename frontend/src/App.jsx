@@ -18,6 +18,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -366,8 +367,7 @@ export default function App() {
   const todoItemRefs = useRef(new Map());
 
   const [events, setEvents] = useState([]);
-  const [showEventForm, setShowEventForm] = useState(false);
-  const [newEvent, setNewEvent] = useState({ title: '', start_time: '', location: '' });
+  const [eventDraft, setEventDraft] = useState(null);
 
   const [showHwForm, setShowHwForm] = useState(false);
   const [newHw, setNewHw] = useState({ course: '', title: '', deadline: '' });
@@ -830,14 +830,15 @@ export default function App() {
   };
 
   // Calendar
-  const handleAddEvent = async (e) => {
-    e.preventDefault();
-    if (!newEvent.title.trim() || !newEvent.start_time) return;
-    await api.addCalendarEvent(newEvent);
-    setNewEvent({ title: '', start_time: '', location: '' });
-    setShowEventForm(false);
-    const res = await api.getCalendar();
-    setEvents(res.events || []);
+  const saveEvent = async (fields) => {
+    const result = eventDraft.id == null
+      ? await api.addCalendarEvent(fields)
+      : await api.updateCalendarEvent(eventDraft.id, fields);
+    const saved = result.event;
+    setEvents((prev) => [...prev.filter((ev) => ev.id !== saved.id), saved].sort(
+      (a, b) => a.start_time.localeCompare(b.start_time) || b.id - a.id
+    ));
+    setEventDraft(null);
   };
 
   const removeEvent = async (id) => {
@@ -1732,35 +1733,10 @@ export default function App() {
             <div className="card-title">
               <CalendarIcon size={17} /> Calendar
             </div>
-            <button className="btn" onClick={() => setShowEventForm((v) => !v)}>
+            <button className="btn" onClick={() => setEventDraft({})}>
               <Plus size={14} /> Add
             </button>
           </div>
-
-          {showEventForm && (
-            <form className="stack-form" onSubmit={handleAddEvent}>
-              <input
-                placeholder="Event title"
-                value={newEvent.title}
-                onChange={(e) => setNewEvent({ ...newEvent, title: e.target.value })}
-                required
-              />
-              <div style={{ display: 'flex', gap: 8 }}>
-                <input
-                  type="datetime-local"
-                  value={newEvent.start_time}
-                  onChange={(e) => setNewEvent({ ...newEvent, start_time: e.target.value })}
-                  required
-                />
-                <input
-                  placeholder="Location"
-                  value={newEvent.location}
-                  onChange={(e) => setNewEvent({ ...newEvent, location: e.target.value })}
-                />
-              </div>
-              <button className="btn btn-primary" type="submit">Save Event</button>
-            </form>
-          )}
 
           <div className="card-body">
             {events.length ? (
@@ -1774,8 +1750,21 @@ export default function App() {
                       {ev.source === 'voice' && <span className="badge green">Voice</span>}
                     </div>
                   </div>
-                  <button className="btn-icon" onClick={() => removeEvent(ev.id)}>
-                    <Trash2 size={14} />
+                  <button
+                    className="btn-icon"
+                    aria-label={`Edit ${ev.title}`}
+                    title="Edit event"
+                    onClick={() => setEventDraft(ev)}
+                  >
+                    <Pencil size={15} />
+                  </button>
+                  <button
+                    className="btn-icon"
+                    aria-label={`Delete ${ev.title}`}
+                    title="Delete event"
+                    onClick={() => removeEvent(ev.id)}
+                  >
+                    <Trash2 size={15} />
                   </button>
                 </div>
               ))
@@ -1785,6 +1774,10 @@ export default function App() {
           </div>
         </section>
       </main>
+
+      {eventDraft && (
+        <CalendarEventDialog event={eventDraft} onSave={saveEvent} onClose={() => setEventDraft(null)} />
+      )}
 
       {/* Notice Content Modal */}
       {selectedNotice && (
@@ -2038,6 +2031,100 @@ export default function App() {
         </div>
       )}
     </div>
+  );
+}
+
+function localDateTime(date) {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 16);
+}
+
+function CalendarEventDialog({ event, onSave, onClose }) {
+  const dialog = useRef(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const editing = event.id != null;
+
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    const fields = Object.fromEntries(new FormData(e.currentTarget));
+    fields.title = fields.title.trim();
+    fields.end_time = fields.end_time || null;
+    if (!fields.title) {
+      setError('Enter an event title.');
+      return;
+    }
+    if (fields.end_time && fields.end_time < fields.start_time) {
+      setError('End time must be after the start.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(fields);
+    } catch (err) {
+      setError(err.message.includes('Event not found')
+        ? 'This event was deleted. Cancel to return to Calendar.'
+        : 'Could not save this event. Check the connection and try again.');
+      setSaving(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={dialog}
+      className="modal calendar-dialog"
+      aria-labelledby="calendar-dialog-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!saving) onClose();
+      }}
+    >
+      <form onSubmit={submit}>
+        <div className="modal-header">
+          <strong id="calendar-dialog-title">{editing ? 'Edit event' : 'Add event'}</strong>
+          <button type="button" className="btn-icon" aria-label="Close" onClick={onClose} disabled={saving}>
+            <X size={18} />
+          </button>
+        </div>
+        <label>
+          Event title
+          <input name="title" defaultValue={event.title || ''} required autoFocus />
+        </label>
+        <div className="calendar-times">
+          <label>
+            Start
+            <input type="datetime-local" name="start_time" required
+              defaultValue={editing ? event.start_time : localDateTime(new Date())} />
+          </label>
+          <label>
+            End (optional)
+            <input type="datetime-local" name="end_time" defaultValue={event.end_time || ''} />
+          </label>
+        </div>
+        <label>
+          Location
+          <input name="location" defaultValue={event.location || ''} />
+        </label>
+        <label>
+          Notes
+          <textarea name="notes" defaultValue={event.notes || ''} rows={3} />
+        </label>
+        {error && <div className="error-box" role="alert">{error}</div>}
+        <div className="calendar-actions">
+          <button className="btn" type="button" onClick={onClose} disabled={saving}>Cancel</button>
+          <button className="btn btn-primary" type="submit" disabled={saving}>
+            {saving ? 'Saving...' : editing ? 'Save changes' : 'Save Event'}
+          </button>
+        </div>
+      </form>
+    </dialog>
   );
 }
 

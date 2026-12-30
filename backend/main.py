@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from datetime import datetime
 import os
 from pathlib import Path
 import subprocess
@@ -77,12 +78,15 @@ class NoticeReadUpdate(BaseModel):
     read: bool = True
 
 
-class CalendarEventCreate(BaseModel):
+class CalendarEventFields(BaseModel):
     title: str
     start_time: str
     end_time: str | None = None
     location: str | None = None
     notes: str | None = None
+
+
+class CalendarEventCreate(CalendarEventFields):
     source: str = "manual"
 
 
@@ -219,6 +223,31 @@ def create_calendar_event(body: CalendarEventCreate):
             (body.title.strip(), body.start_time, body.end_time, body.location, body.notes, body.source),
         )
         row = conn.execute("SELECT * FROM calendar_events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return {"event": dict(row)}
+
+
+@app.put("/api/calendar/{event_id}")
+def update_calendar_event(event_id: int, body: CalendarEventFields):
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=422, detail="Event title is required")
+    try:
+        start = datetime.fromisoformat(body.start_time)
+        end = datetime.fromisoformat(body.end_time) if body.end_time else None
+        if end and end < start:
+            raise HTTPException(status_code=422, detail="End time must be after the start")
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid event date or time") from exc
+
+    with get_db() as conn:
+        cur = conn.execute(
+            """UPDATE calendar_events SET title = ?, start_time = ?, end_time = ?, location = ?, notes = ?
+               WHERE id = ?""",
+            (title, body.start_time, body.end_time or None, body.location, body.notes, event_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(status_code=404, detail="Event not found")
+        row = conn.execute("SELECT * FROM calendar_events WHERE id = ?", (event_id,)).fetchone()
         return {"event": dict(row)}
 
 

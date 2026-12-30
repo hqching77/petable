@@ -98,6 +98,8 @@ export const api = {
   getCalendar: () => request('/api/calendar'),
   addCalendarEvent: (data) =>
     request('/api/calendar', { method: 'POST', body: JSON.stringify(data) }),
+  updateCalendarEvent: (id, data) =>
+    request(`/api/calendar/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteCalendarEvent: (id) => request(`/api/calendar/${id}`, { method: 'DELETE' }),
 
   // Voice
