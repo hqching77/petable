@@ -684,7 +684,7 @@ export default function App() {
               />
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
-                  placeholder="IMAP Host (e.g. mails.tsinghua.edu.cn)"
+                  placeholder="IMAP Host"
                   value={newAccount.imap_host}
                   onChange={(e) => setNewAccount({ ...newAccount, imap_host: e.target.value })}
                   required
@@ -735,7 +735,7 @@ export default function App() {
               {accounts.map((a) => (
                 <div className="list-item" key={a.id}>
                   <div className="item-main">
-                    <div className="item-title">{a.label} ({a.email})</div>
+                    <div className="item-title">{a.label}</div>
                     <div className="item-meta">{a.imap_host}:{a.imap_port}</div>
                   </div>
                   <button className="btn" style={{ padding: '5px 10px', fontSize: '0.78rem' }} onClick={() => handleTestSavedAccount(a)} disabled={testingAccount}>
