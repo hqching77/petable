@@ -1675,37 +1675,53 @@ export default function App() {
                   const dayStyle = courseStyle(g.date);
                   const isOpen = Boolean(expandedSkippedDays[g.date]);
                   return (
-                    <div
-                      key={g.date}
-                      style={{
-                        ...dayStyle,
-                        borderLeft: '3px solid var(--course-color)',
-                        background: 'var(--course-bg)',
-                        borderRadius: 14,
-                        padding: '8px 10px',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 6,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
-                        <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--course-color)' }}>
-                          {formatCourseDayDate(g.date)}
-                        </span>
-                        {g.skipped.length > 0 && (
-                          <button
-                            className="btn-icon"
-                            style={{ width: 'auto', height: 22, padding: '0 6px', fontSize: '0.74rem', gap: 3 }}
-                            onClick={() =>
-                              setExpandedSkippedDays((prev) => ({ ...prev, [g.date]: !prev[g.date] }))
-                            }
-                            title="Show/hide skipped classes"
-                          >
-                            <span>{isOpen ? '▴' : '▾'}</span>
-                            <span>{g.skipped.length}</span>
-                          </button>
-                        )}
+                    <div key={g.date} style={{ ...dayStyle, display: 'flex', flexDirection: 'column', marginTop: 4 }}>
+                      {/* Folder Tab sticking out top-left */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <div
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            padding: '4px 12px',
+                            background: 'var(--course-bg)',
+                            border: '1px solid var(--course-color)',
+                            borderBottom: 'none',
+                            borderRadius: '10px 10px 0 0',
+                            fontSize: '0.78rem',
+                            fontWeight: 700,
+                            color: 'var(--course-color)',
+                          }}
+                        >
+                          <span>{formatCourseDayDate(g.date)}</span>
+                          {g.skipped.length > 0 && (
+                            <button
+                              className="btn-icon"
+                              style={{ width: 'auto', height: 18, padding: '0 4px', fontSize: '0.74rem', gap: 2, color: 'var(--course-color)' }}
+                              onClick={() =>
+                                setExpandedSkippedDays((prev) => ({ ...prev, [g.date]: !prev[g.date] }))
+                              }
+                              title="Show/hide skipped classes"
+                            >
+                              <span>{isOpen ? '▴' : '▾'}</span>
+                              <span>{g.skipped.length}</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
+
+                      {/* Folder Body */}
+                      <div
+                        style={{
+                          border: '1px solid var(--course-color)',
+                          background: 'var(--course-bg)',
+                          borderRadius: '0 14px 14px 14px',
+                          padding: '8px 10px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
 
                       {g.going.map((c, idx) => {
                         const exam = isExamCourse(c);
@@ -1771,6 +1787,7 @@ export default function App() {
                             </button>
                           </div>
                         ))}
+                      </div>
                     </div>
                   );
                 });
