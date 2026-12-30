@@ -12,7 +12,7 @@ Petable is a tablet dashboard. FastAPI serves the React build and stores local d
 ## Email
 
 - `backend/services/email_service.py` reads the latest 15 INBOX messages per enabled account on Sync. It checks all inbox UIDs to reconcile removals. Preserve cached rows on IMAP errors. Keep migrations in `backend/db.py` compatible with existing databases.
-- `GET /api/emails?important_only=false` returns up to 40 cached messages. The default filter selects important rows. Counts cover the entire cache, including messages filed through Petable. Tab changes read the cache. Sync contacts IMAP.
+- The Email card opens on Inbox. Both tabs and counts include read and unread mail still in enabled accounts’ inboxes. The list displays up to 40 entries with the receiving address, sender and a clean excerpt. Membership refreshes every minute. Sync fetches message bodies and repairs old previews.
 - `backend/services/llm.py` tries Gemini, then OpenAI, then local rules. Configured providers receive the sender, subject, up to 500 characters of the snippet and eligible folder names. Treat these as untrusted data. Keep credentials, real mail, database files and logs out of commits and tests.
 - Suggest an exact folder from the same account only when there is a clear match. Leave ambiguous messages without a suggestion. A move requires a user action. Use fake IMAP accounts and a temporary database in tests.
 - Verify both tabs, provider failures, stale folder names and failed moves. Check `frontend/src/api.js` and `backend/main.py` together when changing request or response fields.

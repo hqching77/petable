@@ -439,12 +439,14 @@ def list_emails(important_only: bool = True):
 
 
 @app.get("/api/emails/folders")
-async def list_email_folders():
-    return {"folders": await get_all_email_folders()}
+async def list_email_folders(account_email: str | None = None):
+    return {"folders": await get_all_email_folders(account_email)}
 
 
 @app.post("/api/emails/sync")
-async def trigger_email_sync():
+async def trigger_email_sync(inbox_only: bool = False):
+    if inbox_only:
+        return await sync_emails(limit_per_account=0)
     return await sync_emails()
 
 

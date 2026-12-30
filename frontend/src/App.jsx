@@ -291,11 +291,11 @@ export default function App() {
   const hwItemRefs = useRef(new Map());
 
   const [emails, setEmails] = useState([]);
-  const [emailFolders, setEmailFolders] = useState({});
-  const [importantOnly, setImportantOnly] = useState(true);
+  const [emailFolders, setEmailFolders] = useState(null);
+  const [importantOnly, setImportantOnly] = useState(false);
   const [emailCounts, setEmailCounts] = useState({ important: 0, total: 0 });
   const emailRequest = useRef(0);
-  const emailFilter = useRef(true);
+  const emailFilter = useRef(false);
   const refreshEmails = useCallback(async () => {
     const request = ++emailRequest.current;
     const result = await api.getEmails(emailFilter.current);
@@ -336,19 +336,17 @@ export default function App() {
   };
 
   const handleMoveEmail = async (em, targetFolder) => {
-    if (!targetFolder) return;
+    if (!targetFolder || !destinations.includes(targetFolder)) return;
     setEmailActionBusy(em.uid_key);
     try {
       const res = await api.moveEmailFolder(em.uid_key, targetFolder);
       if (!res.ok) {
+        setEmailFolders({});
         setEmailSyncErrors([res.message || 'Failed to move email']);
       } else {
-        setSelectedEmail((prev) => prev?.uid_key === em.uid_key ? null : prev);
-        setEmails((prev) =>
-          prev.map((item) =>
-            item.uid_key === em.uid_key ? { ...item, folder: targetFolder, is_read: 1 } : item
-          )
-        );
+        setSelectedEmailKey(null);
+        setEmails((prev) => prev.filter((item) => item.uid_key !== em.uid_key));
+        await refreshEmails();
       }
     } catch (err) {
       setEmailSyncErrors([err.message]);
@@ -376,7 +374,26 @@ export default function App() {
   const [newHw, setNewHw] = useState({ course: '', title: '', deadline: '' });
 
   const [showVoice, setShowVoice] = useState(false);
-  const [selectedEmail, setSelectedEmail] = useState(null);
+  const [selectedEmailKey, setSelectedEmailKey] = useState(null);
+  const selectedEmail = emails.find((item) => item.uid_key === selectedEmailKey);
+  const selectedAccount = selectedEmail?.account_email;
+  const destinations = emailFolders?.[selectedAccount] || [];
+  const suggestedFolder = destinations.includes(selectedEmail?.recommended_folder)
+    ? selectedEmail.recommended_folder
+    : null;
+
+  useEffect(() => {
+    if (!selectedAccount) return;
+    let current = true;
+    api.getEmailFolders(selectedAccount)
+      .then((result) => {
+        if (current) setEmailFolders(result.folders || {});
+      })
+      .catch(() => {
+        if (current) setEmailFolders({});
+      });
+    return () => { current = false; };
+  }, [selectedAccount, selectedEmailKey]);
   const [selectedSession, setSelectedSession] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -402,13 +419,6 @@ export default function App() {
   const [updatingServer, setUpdatingServer] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
   const [accounts, setAccounts] = useState([]);
-  const accountLabelByEmail = React.useMemo(() => {
-    const m = {};
-    for (const a of accounts) {
-      if (a.email) m[a.email] = a.label || a.email;
-    }
-    return m;
-  }, [accounts]);
   const [newAccount, setNewAccount] = useState({
     label: '',
     email: '',
@@ -485,26 +495,34 @@ export default function App() {
   }, [loadAll]);
 
   useEffect(() => {
-    api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
     api.getEmailAccounts().then((r) => setAccounts(r.accounts || [])).catch(() => {});
   }, []);
 
-  const handleSyncEmails = async () => {
-    setSyncingEmails(true);
-    setEmailSyncErrors([]);
+  const emailSyncInFlight = useRef(false);
+  const handleSyncEmails = useCallback(async (inboxOnly = false) => {
+    if (inboxOnly && emailSyncInFlight.current) return;
+    if (!inboxOnly) emailSyncInFlight.current = true;
+    if (!inboxOnly) setSyncingEmails(true);
     try {
-      const syncRes = await api.syncEmails();
-      if (syncRes.errors?.length) {
-        setEmailSyncErrors(syncRes.errors);
-      }
+      const result = await api.syncEmails(inboxOnly);
+      if (!inboxOnly || result.errors?.length) setEmailSyncErrors(result.errors || []);
       await refreshEmails();
-      api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
     } catch (err) {
       setEmailSyncErrors([err.message]);
     } finally {
-      setSyncingEmails(false);
+      if (!inboxOnly) {
+        emailSyncInFlight.current = false;
+        setSyncingEmails(false);
+      }
     }
-  };
+  }, [refreshEmails]);
+
+  // Reconcile external moves without downloading or classifying message bodies.
+  useEffect(() => {
+    handleSyncEmails(true);
+    const timer = setInterval(() => handleSyncEmails(true), 60000);
+    return () => clearInterval(timer);
+  }, [handleSyncEmails]);
 
   // --- Todos Actions (optimistic) ---
   const handleAddTodo = async (e) => {
@@ -911,6 +929,7 @@ export default function App() {
 
   const handleDeleteAccount = async (id) => {
     await api.deleteEmailAccount(id);
+    await refreshEmails();
     setAccounts((prev) => prev.filter((a) => a.id !== id));
   };
 
@@ -1394,12 +1413,12 @@ export default function App() {
                 className={`tab ${!importantOnly ? 'active' : ''}`}
                 onClick={() => showEmails(false)}
               >
-                All ({emailCounts.total})
+                Inbox ({emailCounts.total})
               </button>
               <button
                 className="btn"
                 style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                onClick={handleSyncEmails}
+                onClick={() => handleSyncEmails()}
                 disabled={syncingEmails}
                 title="Sync IMAP"
               >
@@ -1416,88 +1435,25 @@ export default function App() {
                 ))}
               </div>
             )}
-            {emailCounts.total > 0 && (
-              <div className="item-meta">
-                {emailCounts.important === emailCounts.total
-                  ? 'Every cached email is marked important.'
-                  : 'Important highlights personal requests, deadlines, security alerts and bills.'}
-                {emails.length < (importantOnly ? emailCounts.important : emailCounts.total) && ' Showing the latest 40.'}
-              </div>
-            )}
-            {emails.length ? (
-              emails.map((em) => (
-                <div
-                  className={`list-item ${em.is_read ? 'done' : ''}`}
-                  key={em.uid_key}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => {
-                    setSelectedEmail(em);
-                    if (!em.is_read) handleMarkEmailRead(em);
-                  }}
-                >
-                  <div className="item-main">
-                    <div className="item-title" style={{ textDecoration: 'none' }}>{em.subject}</div>
-                    <div className="item-meta">
-                      {em.account_email && (
-                        <span className="badge green">
-                          {accountLabelByEmail[em.account_email] || em.account_email}
-                        </span>
-                      )}
-                      <span className="badge">{em.folder || 'INBOX'}</span>
-                      <span className="badge warn">{em.is_important ? 'Important' : 'Routine'} · {em.category || 'mail'}</span>
-                      <span>{em.classifier || 'Legacy'}</span>
-                      <span>{em.sender}</span>
-                    </div>
-                    {em.summary && <div className="item-meta">{em.summary}</div>}
-                    <div
-                      className="item-meta"
-                      style={{ marginTop: 6, alignItems: 'center' }}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      {!em.is_read && (
-                        <button
-                          className="btn"
-                          style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                          disabled={emailActionBusy === em.uid_key}
-                          onClick={() => handleMarkEmailRead(em)}
-                        >
-                          Mark Read
-                        </button>
-                      )}
-                      {em.recommended_folder &&
-                        (emailFolders[em.account_email] || []).includes(em.recommended_folder) &&
-                        em.recommended_folder !== (em.folder || 'INBOX') && (
-                        <button
-                          className="btn btn-primary"
-                          style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                          disabled={emailActionBusy === em.uid_key}
-                          onClick={() => handleMoveEmail(em, em.recommended_folder)}
-                        >
-                          Suggested move → {em.recommended_folder}
-                        </button>
-                      )}
-                      <select
-                        style={{ width: 'auto', padding: '3px 7px', fontSize: '0.75rem' }}
-                        value=""
-                        disabled={emailActionBusy === em.uid_key}
-                        onChange={(e) => {
-                          if (e.target.value) handleMoveEmail(em, e.target.value);
-                        }}
-                      >
-                        <option value="">Move to...</option>
-                        {(emailFolders[em.account_email] || [])
-                          .filter((f) => f !== (em.folder || 'INBOX'))
-                          .map((f) => (
-                            <option key={f} value={f}>{f}</option>
-                          ))}
-                      </select>
-                    </div>
-                  </div>
-                </div>
-              ))
-            ) : (
+            {emails.map((em) => (
+              <button
+                className={`mail-preview${em.is_read ? '' : ' unread'}`}
+                key={em.uid_key}
+                onClick={() => {
+                  setEmailFolders(null);
+                  setSelectedEmailKey(em.uid_key);
+                  if (!em.is_read) handleMarkEmailRead(em);
+                }}
+              >
+                <span className="mail-account">{em.account_email}</span>
+                <span className="mail-sender">{em.sender}</span>
+                <span className="mail-excerpt">{em.snippet || em.subject}</span>
+              </button>
+            ))}
+            {!emails.length && (
               <div className="empty">
-                {importantOnly && emailCounts.total ? 'No important messages. Tap All to see the rest.' : 'Add an IMAP account in Settings, then tap Sync.'}
+                {importantOnly && emailCounts.total ? 'No important messages in Inbox.' :
+                  accounts.length ? 'Inbox is empty. Tap Sync to check for new mail.' : 'Add an IMAP account in Settings, then tap Sync.'}
               </div>
             )}
           </div>
@@ -1886,59 +1842,47 @@ export default function App() {
       )}
 
       {selectedEmail && (
-        <div className="modal-backdrop" onClick={() => setSelectedEmail(null)}>
-          <div className="modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-backdrop" onClick={() => setSelectedEmailKey(null)}>
+          <div className="modal mail-detail" role="dialog" aria-label="Email" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div>
-                <strong>{selectedEmail.subject}</strong>
-                <div className="item-meta">
-                  <span className="badge">{selectedEmail.folder || 'INBOX'}</span>
-                  <span className="badge warn">{selectedEmail.category || 'mail'}</span>
-                  <span>{selectedEmail.sender}</span>
-                  {selectedEmail.date && <span>{selectedEmail.date}</span>}
-                </div>
+              <div className="item-main">
+                <div className="mail-account">{selectedEmail.account_email}</div>
+                <strong className="mail-sender">{selectedEmail.sender}</strong>
               </div>
-              <button className="btn-icon" onClick={() => setSelectedEmail(null)}>
+              <button className="btn-icon" aria-label="Close email" onClick={() => setSelectedEmailKey(null)}>
                 <X size={18} />
               </button>
             </div>
-            {selectedEmail.summary && (
-              <div className="item-meta" style={{ marginBottom: 8 }}>
-                <strong>Summary</strong> {selectedEmail.summary}
-              </div>
-            )}
-            <div className="reply-box">{selectedEmail.snippet || 'No message body cached.'}</div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              {selectedEmail.recommended_folder &&
-                selectedEmail.recommended_folder !== selectedEmail.folder &&
-                (emailFolders[selectedEmail.account_email] || []).includes(selectedEmail.recommended_folder) && (
-                <button
-                  className="btn btn-primary"
-                  disabled={emailActionBusy === selectedEmail.uid_key}
-                  onClick={async () => {
-                    await handleMoveEmail(selectedEmail, selectedEmail.recommended_folder);
-                  }}
-                >
-                  Suggested move → {selectedEmail.recommended_folder}
-                </button>
+            <div className="mail-subject">{selectedEmail.subject}</div>
+            {selectedEmail.snippet && <div className="mail-body">{selectedEmail.snippet}</div>}
+            {emailSyncErrors.map((error, index) => <div key={index} className="error-box">{error}</div>)}
+            <div className="mail-actions">
+              {!emailFolders ? (
+                <span>Checking folders…</span>
+              ) : destinations.length ? (
+                <>
+                  {suggestedFolder && (
+                    <button
+                      className="btn btn-primary"
+                      disabled={emailActionBusy === selectedEmail.uid_key}
+                      onClick={() => handleMoveEmail(selectedEmail, suggestedFolder)}
+                    >
+                      Move to {suggestedFolder}
+                    </button>
+                  )}
+                  <select
+                    aria-label="Move to folder"
+                    value=""
+                    disabled={emailActionBusy === selectedEmail.uid_key}
+                    onChange={(e) => handleMoveEmail(selectedEmail, e.target.value)}
+                  >
+                    <option value="">Move to…</option>
+                    {destinations.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
+                  </select>
+                </>
+              ) : (
+                <span>No available folders for this account.</span>
               )}
-              <select
-                style={{ width: 'auto' }}
-                value=""
-                disabled={emailActionBusy === selectedEmail.uid_key}
-                onChange={async (e) => {
-                  const target = e.target.value;
-                  if (!target) return;
-                  await handleMoveEmail(selectedEmail, target);
-                }}
-              >
-                <option value="">Move to folder...</option>
-                {(emailFolders[selectedEmail.account_email] || [])
-                  .filter((f) => f !== (selectedEmail.folder || 'INBOX'))
-                  .map((f) => (
-                    <option key={f} value={f}>{f}</option>
-                  ))}
-              </select>
             </div>
           </div>
         </div>

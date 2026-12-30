@@ -1,5 +1,7 @@
 import asyncio
 import email
+from email.message import Message
+from html.parser import HTMLParser
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import imaplib
@@ -28,89 +30,121 @@ def _decode_mime(value: str | None) -> str:
     return "".join(out).strip()
 
 
-def _extract_snippet(msg: email.message.Message) -> str:
-    body = ""
-    if msg.is_multipart():
-        for part in msg.walk():
-            ctype = part.get_content_type()
-            disp = str(part.get("Content-Disposition") or "")
-            if "attachment" in disp.lower():
-                continue
-            if ctype == "text/plain":
-                payload = part.get_payload(decode=True)
-                if payload:
-                    charset = part.get_content_charset() or "utf-8"
-                    body = payload.decode(charset, errors="replace")
-                    break
-        if not body:
-            for part in msg.walk():
-                if part.get_content_type() == "text/html":
-                    payload = part.get_payload(decode=True)
-                    if payload:
-                        charset = part.get_content_charset() or "utf-8"
-                        html = payload.decode(charset, errors="replace")
-                        body = re.sub(r"<[^>]+>", " ", html)
-                        break
-    else:
-        payload = msg.get_payload(decode=True)
-        if payload:
-            charset = msg.get_content_charset() or "utf-8"
-            body = payload.decode(charset, errors="replace")
-            if msg.get_content_type() == "text/html":
-                body = re.sub(r"<[^>]+>", " ", body)
+class _VisibleText(HTMLParser):
+    """Collect text only, ignoring email styles, scripts and hidden preheaders."""
 
-    body = re.sub(r"\s+", " ", body).strip()
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.hidden: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("br", "hr", "img", "input", "link", "meta", "source", "wbr"):
+            self.parts.append(" ")
+            return
+        props = dict(attrs)
+        if self.hidden or tag in ("head", "style", "script", "title", "template", "svg", "noscript") or (
+            "hidden" in props or re.search(r"(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all)",
+                                           props.get("style") or "", re.I)
+        ):
+            self.hidden.append(tag)
+        elif tag in ("p", "div", "li", "td", "tr", "section", "h1", "h2", "h3", "table"):
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if self.hidden:
+            if tag in self.hidden:
+                while self.hidden.pop() != tag:
+                    pass
+        elif tag in ("p", "div", "li", "td", "tr", "section", "h1", "h2", "h3", "table"):
+            self.parts.append(" ")
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def _preview_text(body: str, html: bool = False) -> str:
+    if html or re.search(r"<(?:html|head|style|body|table|div|p|script)\b", body, re.I):
+        parser = _VisibleText()
+        parser.feed(body)
+        parser.close()
+        body = "".join(parser.parts)
+    body = re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", body)
+    body = " ".join(body.split())
+    # Older previews can be truncated halfway through an inline stylesheet.
+    if re.search(r"@media\s|box-sizing\s*:|[\w.#*-]+\s*\{\s*[-\w]+\s*:", body, re.I):
+        return ""
     return body[:500]
 
 
-_FOLDERS_CACHE: dict[str, list[str]] = {}
+def _extract_snippet(msg: Message) -> str:
+    if msg.get_content_disposition() == "attachment" or msg.get_filename():
+        return ""
+    if msg.get_content_maintype() == "multipart":
+        parts = sorted(msg.get_payload(), key=lambda child: child.get_content_type() == "text/html")
+        for part in parts:
+            text = _extract_snippet(part)
+            if text:
+                return text
+        return ""
+    if msg.get_content_type() not in ("text/plain", "text/html"):
+        return ""
+    payload = msg.get_payload(decode=True) or b""
+    try:
+        text = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+    except LookupError:
+        text = payload.decode("utf-8", errors="replace")
+    return _preview_text(text, html=msg.get_content_type() == "text/html")
 
 
 def _parse_imap_list_line(line: bytes) -> str | None:
-    text = line.decode("utf-8", errors="replace")
-    if "\\Noselect" in text:
+    # Consume the flags and delimiter first. Mailbox names may contain spaces.
+    match = re.fullmatch(rb'\(([^)]*)\)\s+(?:NIL|"(?:\\.|[^"\\])*")\s+(.+)', line, re.I)
+    if not match:
         return None
-    m = re.search(r'"([^"]+)"\s*$', text)
-    if m:
-        return m.group(1).strip()
-    parts = text.split()
-    return parts[-1].strip('"') if parts else None
+    flags, raw = match.groups()
+    if {b"\\noselect", b"\\nonexistent"} & set(flags.lower().split()):
+        return None
+    if raw.startswith(b'"'):
+        if not raw.endswith(b'"'):
+            return None
+        raw = re.sub(rb'\\(["\\])', rb'\1', raw[1:-1])
+    if not raw or any(c in raw for c in (b"\r", b"\n", b"\0")):
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _listed_folders(mail: imaplib.IMAP4_SSL) -> list[str]:
+    status, data = mail.list()
+    if status != "OK" or not data:
+        return []
+    folders = []
+    for line in data:
+        if isinstance(line, bytes):
+            name = _parse_imap_list_line(line)
+            if name and name.casefold() != "inbox" and name not in folders:
+                folders.append(name)
+    return folders
 
 
 def _list_account_folders(account: dict[str, Any]) -> list[str]:
     try:
-        mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
-        mail.login(account["username"], account["password"])
-        status, data = mail.list()
-        mail.logout()
-        if status != "OK" or not data:
-            return []
-        folders = []
-        for raw in data:
-            if isinstance(raw, bytes):
-                name = _parse_imap_list_line(raw)
-                if name and name not in folders:
-                    folders.append(name)
-        _FOLDERS_CACHE[account["email"]] = folders
-        return folders
-    except Exception:
-        return _FOLDERS_CACHE.get(account["email"], [])
+        with imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15) as mail:
+            mail.login(account["username"], account["password"])
+            return _listed_folders(mail)
+    except (OSError, imaplib.IMAP4.error):
+        return []
 
 
-async def get_all_email_folders() -> dict[str, list[str]]:
+async def get_all_email_folders(account_email: str | None = None) -> dict[str, list[str]]:
     with get_db() as conn:
-        accounts = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM email_accounts WHERE enabled = 1 ORDER BY id ASC").fetchall()
-        ]
-    result: dict[str, list[str]] = {}
-    for acc in accounts:
-        cached = _FOLDERS_CACHE.get(acc["email"])
-        if cached is not None:
-            result[acc["email"]] = cached
-        else:
-            result[acc["email"]] = await asyncio.to_thread(_list_account_folders, acc)
-    return result
+        accounts = [dict(row) for row in conn.execute(
+            "SELECT * FROM email_accounts WHERE enabled = 1 AND (? IS NULL OR email = ?)",
+            (account_email, account_email),
+        )]
+    lists = await asyncio.gather(*(asyncio.to_thread(_list_account_folders, acc) for acc in accounts))
+    return {acc["email"]: folders for acc, folders in zip(accounts, lists)}
 
 
 def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[dict[str, Any]], set[str], dict[str, bool], list[str], str | None]:
@@ -121,19 +155,11 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
     try:
         mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
         mail.login(account["username"], account["password"])
-        # Fetch real folders
-        st_l, list_data = mail.list()
-        if st_l == "OK" and list_data:
-            for raw in list_data:
-                if isinstance(raw, bytes):
-                    fname = _parse_imap_list_line(raw)
-                    if fname and fname not in folders:
-                        folders.append(fname)
-            _FOLDERS_CACHE[account["email"]] = folders
-
+        if limit > 0:
+            folders = _listed_folders(mail)
         if mail.select("INBOX", readonly=True)[0] != "OK":
             raise RuntimeError("Cannot open INBOX")
-        status, data = mail.uid("search", None, "ALL")
+        status, data = mail.uid("search", None, "UNDELETED")
         if status != "OK" or not data or not isinstance(data[0], bytes):
             raise RuntimeError("Cannot list INBOX messages")
         if not data[0]:
@@ -144,7 +170,19 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
         for u in all_uids:
             inbox_uid_keys.add(f"{account['email']}::{u.decode('ascii', errors='ignore')}")
 
-        uids = all_uids[-limit:]
+        uids = all_uids[-limit:] if limit > 0 else []
+        if limit > 0:
+            # Repair pre-upgrade CSS previews even after they leave the newest page.
+            with get_db() as conn:
+                damaged = {
+                    row["uid_key"] for row in conn.execute(
+                        """SELECT uid_key, snippet FROM email_cache
+                           WHERE account_email = ? AND folder = 'INBOX' AND snippet LIKE '%{%'""",
+                        (account["email"],),
+                    ) if not _preview_text(row["snippet"])
+                }
+            older = [uid for uid in all_uids[:-limit] if f"{account['email']}::{uid.decode('ascii')}" in damaged]
+            uids = older[-limit:] + uids
         for uid_bytes in reversed(uids):
             uid = uid_bytes.decode("ascii", errors="ignore")
             uid_key = f"{account['email']}::{uid}"
@@ -228,30 +266,37 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
             for row in cached_inbox:
                 if row["uid_key"] not in inbox_uid_keys:
                     conn.execute("DELETE FROM email_cache WHERE uid_key = ?", (row["uid_key"],))
+            if limit_per_account == 0:
+                continue
             cached = {
                 row["uid_key"]: row
                 for row in conn.execute(
-                    "SELECT uid_key, classifier, classification_context FROM email_cache WHERE account_email = ?",
+                    "SELECT uid_key, classifier, classification_context, snippet FROM email_cache WHERE account_email = ?",
                     (acc["email"],),
                 )
             }
-            if folders:
-                placeholders = ",".join("?" for _ in folders)
-                conn.execute(
-                    f"UPDATE email_cache SET recommended_folder = NULL WHERE account_email = ? "
-                    f"AND recommended_folder NOT IN ({placeholders})",
-                    (acc["email"], *folders),
-                )
+            # Drop stale suggestions even when LIST returns an empty set.
+            for row in conn.execute(
+                "SELECT uid_key, recommended_folder FROM email_cache WHERE account_email = ? AND recommended_folder IS NOT NULL",
+                (acc["email"],),
+            ):
+                if row["recommended_folder"] not in folders:
+                    conn.execute("UPDATE email_cache SET recommended_folder = NULL WHERE uid_key = ?", (row["uid_key"],))
 
         context = json.dumps([sorted(folders), providers])
         for item in raw_items:
             previous = cached.get(item["uid_key"])
+            if previous and previous["snippet"] != item["snippet"]:
+                with get_db() as conn:
+                    conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?", (item["snippet"], item["uid_key"]))
             if previous and previous["classification_context"] == context:
                 if previous["classifier"] != "Rules" or len(failed) >= len(providers):
                     continue
             verdict = await classify_email(
                 item["sender"], item["subject"], item["snippet"] or "", folders, failed
             )
+            if verdict["recommended_folder"] not in folders:
+                verdict["recommended_folder"] = None
             with get_db() as conn:
                 conn.execute(
                     """
@@ -292,17 +337,29 @@ def _mark_read_imap(account: dict[str, Any], folder: str, uid: str) -> tuple[boo
 
 def _move_folder_imap(account: dict[str, Any], src_folder: str, uid: str, target_folder: str) -> tuple[bool, str]:
     try:
-        mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
-        mail.login(account["username"], account["password"])
-        mail.select(src_folder or "INBOX", readonly=False)
-        status, _ = mail.uid("copy", uid, f'"{target_folder}"')
-        if status != "OK":
-            mail.logout()
-            return False, f"IMAP copy to '{target_folder}' failed ({status})"
-        mail.uid("store", uid, "+FLAGS", "(\\Deleted)")
-        mail.expunge()
-        mail.logout()
-        return True, f"Moved to {target_folder}"
+        with imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15) as mail:
+            mail.login(account["username"], account["password"])
+            # Re-check LIST on the connection that will execute the move.
+            if src_folder.upper() != "INBOX" or target_folder not in _listed_folders(mail):
+                return False, "Folder unavailable for this account. Open the message again to refresh folders."
+            if mail.select("INBOX", readonly=False)[0] != "OK":
+                return False, "Cannot open INBOX"
+            status, matches = mail.uid("search", None, "UID", uid, "UNDELETED")
+            if status != "OK" or matches != [uid.encode("ascii")]:
+                return False, "Message is no longer in the Inbox. Tap Sync."
+            destination = '"' + target_folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            if b"MOVE" in mail.capabilities:
+                if mail.uid("move", uid, destination)[0] != "OK":
+                    return False, "The server could not move this message."
+            else:
+                if mail.uid("copy", uid, destination)[0] != "OK":
+                    return False, "The server could not copy this message."
+                if mail.uid("store", uid, "+FLAGS.SILENT", "(\\Deleted)")[0] != "OK":
+                    return False, "Copied, but the original remains in the Inbox. Tap Sync."
+                # A global EXPUNGE would also remove unrelated deleted mail.
+                if b"UIDPLUS" in mail.capabilities:
+                    mail.uid("expunge", uid)
+            return True, f"Moved to {target_folder}"
     except Exception as exc:
         return False, str(exc)
 
@@ -310,7 +367,7 @@ def _move_folder_imap(account: dict[str, Any], src_folder: str, uid: str, target
 async def mark_email_read(uid_key: str) -> dict[str, Any]:
     with get_db() as conn:
         em = conn.execute("SELECT * FROM email_cache WHERE uid_key = ?", (uid_key,)).fetchone()
-        if not em:
+        if not em or em["folder"].upper() != "INBOX":
             return {"ok": False, "message": "Email not found"}
         acc = conn.execute("SELECT * FROM email_accounts WHERE email = ?", (em["account_email"],)).fetchone()
         if not acc:
@@ -327,12 +384,12 @@ async def mark_email_read(uid_key: str) -> dict[str, Any]:
 
 
 async def move_email_to_folder(uid_key: str, target_folder: str) -> dict[str, Any]:
-    target = target_folder.strip()
-    if not target:
+    target = target_folder
+    if not target or target.casefold() == "inbox":
         return {"ok": False, "message": "Target folder is required"}
     with get_db() as conn:
         em = conn.execute("SELECT * FROM email_cache WHERE uid_key = ?", (uid_key,)).fetchone()
-        if not em:
+        if not em or em["folder"].upper() != "INBOX":
             return {"ok": False, "message": "Email not found"}
         acc = conn.execute("SELECT * FROM email_accounts WHERE email = ?", (em["account_email"],)).fetchone()
         if not acc:
@@ -352,21 +409,22 @@ async def move_email_to_folder(uid_key: str, target_folder: str) -> dict[str, An
 
 
 def get_cached_emails(important_only: bool = True, limit: int = 40) -> dict[str, Any]:
+    inbox = """
+        FROM email_cache AS m
+        JOIN email_accounts AS a ON a.email = m.account_email
+        WHERE a.enabled = 1 AND m.folder = 'INBOX' COLLATE NOCASE
+    """
     with get_db() as conn:
-        if important_only:
-            rows = conn.execute(
-                "SELECT * FROM email_cache WHERE is_important = 1 ORDER BY date DESC, fetched_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM email_cache ORDER BY date DESC, fetched_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+        rows = conn.execute(
+            """SELECT m.uid_key, m.account_email, m.sender, m.subject, m.date, m.snippet,
+                      m.is_important, m.is_read, m.folder, m.recommended_folder"""
+            + inbox + " AND (? = 0 OR m.is_important = 1) ORDER BY m.date DESC, m.fetched_at DESC LIMIT ?",
+            (int(important_only), limit),
+        ).fetchall()
         counts = conn.execute(
-            "SELECT COUNT(*) AS total, COALESCE(SUM(is_important), 0) AS important FROM email_cache"
+            "SELECT COUNT(*) AS total, COALESCE(SUM(m.is_important), 0) AS important " + inbox
         ).fetchone()
-        emails = [dict(row) for row in rows]
-        for message in emails:
-            message.pop("classification_context", None)
-        return {"emails": emails, "counts": dict(counts)}
+    emails = [dict(row) for row in rows]
+    for message in emails:
+        message["snippet"] = _preview_text(message["snippet"] or "")
+    return {"emails": emails, "counts": dict(counts)}
