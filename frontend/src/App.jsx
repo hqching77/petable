@@ -929,11 +929,11 @@ export default function App() {
         <div className="ai-summary-strip" onClick={!aiStatus.connected ? openSettings : undefined}>
           <span
             className={`dot ${
-              aiStatus.connected ? (workingCount > 0 ? 'working' : waitingCount > 0 ? 'waiting' : 'done') : 'offline'
+              (aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? (workingCount > 0 ? 'working' : waitingCount > 0 ? 'waiting' : 'done') : 'offline'
             }`}
           />
-          <strong>{aiStatus.connected ? aiStatus.host || 'Main PC' : 'Main PC Offline'}</strong>
-          {aiStatus.connected ? (
+          <strong>{(aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? aiStatus.host || 'Main PC' : 'Main PC Offline'}</strong>
+          {(aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? (
             <span className="ai-summary-counts">
               {workingCount > 0 && <span className="state-chip working">{workingCount} Replying</span>}
               {waitingCount > 0 && <span className="state-chip waiting">{waitingCount} Waiting</span>}
@@ -982,7 +982,7 @@ export default function App() {
           </div>
 
           <div className="card-body">
-            {!aiStatus.connected ? (
+            {!(aiStatus.connected || (aiStatus.sessions && aiStatus.sessions.length > 0)) ? (
               <div className="empty">
                 Waiting for Main PC reporter…
                 <div style={{ marginTop: 8 }}>

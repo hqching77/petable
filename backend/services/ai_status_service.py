@@ -320,6 +320,7 @@ def collect_local_ai_status() -> dict[str, Any]:
 
     return {
         "source": "local",
+        "connected": bool(all_sessions),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         "sessions": all_sessions[:8],
         "agents": [
@@ -347,6 +348,7 @@ def update_remote_ai_status(payload: dict[str, Any]) -> dict[str, Any]:
     global _REMOTE_REPORT, _REMOTE_UPDATED_AT
     _REMOTE_REPORT = payload
     _REMOTE_REPORT["source"] = "remote"
+    _REMOTE_REPORT["connected"] = True
     _REMOTE_REPORT["updated_at"] = datetime.now().isoformat(timespec="seconds")
     _REMOTE_UPDATED_AT = time.time()
     return _REMOTE_REPORT
