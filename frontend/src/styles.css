@@ -974,7 +974,7 @@ input:focus, select:focus {
 
 /* One continuous folder per day. The tab and list share a single seam. */
 .course-folder {
-  --folder-fill: color-mix(in srgb, var(--course-color) 8%, transparent);
+  --folder-fill: color-mix(in srgb, var(--course-color) 11%, transparent);
   --folder-line: color-mix(in srgb, var(--course-color) 44%, transparent);
   flex: none;
 }

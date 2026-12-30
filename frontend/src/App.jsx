@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 
-const COURSE_PALETTE = ['#a5b4fc', '#6ee7c6', '#7dd3fc', '#fcd48b', '#c4b5fd', '#8cdbdd'];
+const COURSE_PALETTE = ['#acbaff', '#65dfbe', '#ffce88', '#82ceff', '#e0acfc', '#9de2a1'];
 
 function renderInlineMd(text) {
   const parts = String(text || '').split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -97,9 +97,8 @@ function formatCourseDayDate(dateStr) {
   return `${day} ${m}/${dt}`;
 }
 
-function courseStyle(dateStr) {
-  const offset = Math.max(0, courseDayOffset(dateStr));
-  return { '--course-color': COURSE_PALETTE[offset % COURSE_PALETTE.length] };
+function courseStyle(groupIndex) {
+  return { '--course-color': COURSE_PALETTE[groupIndex % COURSE_PALETTE.length] };
 }
 
 function formatShortTime(isoStr) {
@@ -1665,12 +1664,12 @@ export default function App() {
                 if (!groups.length) {
                   return <div className="empty">No courses scheduled.</div>;
                 }
-                return groups.map((g) => {
+                return groups.map((g, groupIndex) => {
                   const isOpen = Boolean(expandedSkippedDays[g.date]);
                   const day = formatCourseDayDate(g.date);
                   const classes = isOpen ? [...g.going, ...g.skipped] : g.going;
                   return (
-                    <div className="course-folder" key={g.date} style={courseStyle(g.date)}>
+                    <div className="course-folder" key={g.date} style={courseStyle(groupIndex)}>
                       <div className="course-label">
                         {day}
                         {g.skipped.length > 0 && (
