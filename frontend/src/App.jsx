@@ -102,6 +102,27 @@ function courseStyle(groupIndex) {
   return { '--course-color': COURSE_PALETTE[groupIndex % COURSE_PALETTE.length] };
 }
 
+function MailHeader({ message, detail = false }) {
+  const date = new Date(message.date);
+  const validDate = message.date && !Number.isNaN(date.getTime());
+  const label = message.account_label || 'Mail';
+  return (
+    <span className="mail-heading">
+      <span className="mail-account" data-account={label.toLowerCase()}>{label}</span>
+      <span className="mail-status">{message.is_read ? 'Read' : 'Unread'}</span>
+      {validDate && (
+        <time dateTime={message.date}>
+          {date.toLocaleString('en-GB', {
+            day: 'numeric', month: 'short',
+            year: detail || date.getFullYear() !== new Date().getFullYear() ? 'numeric' : undefined,
+            hour: '2-digit', minute: '2-digit',
+          })}
+        </time>
+      )}
+    </span>
+  );
+}
+
 function formatShortTime(isoStr) {
   if (!isoStr) return '';
   const d = new Date(isoStr);
@@ -291,6 +312,7 @@ export default function App() {
   const hwItemRefs = useRef(new Map());
 
   const [emails, setEmails] = useState([]);
+  const [inboxReady, setInboxReady] = useState(false);
   const [emailFolders, setEmailFolders] = useState(null);
   const [importantOnly, setImportantOnly] = useState(false);
   const [emailCounts, setEmailCounts] = useState({ important: 0, total: 0 });
@@ -374,6 +396,7 @@ export default function App() {
 
   const [showVoice, setShowVoice] = useState(false);
   const [selectedEmailKey, setSelectedEmailKey] = useState(null);
+  const [emailPreview, setEmailPreview] = useState(null);
   const selectedEmail = emails.find((item) => item.uid_key === selectedEmailKey);
   const selectedAccount = selectedEmail?.account_email;
   const destinations = emailFolders?.[selectedAccount] || [];
@@ -384,6 +407,13 @@ export default function App() {
   useEffect(() => {
     if (!selectedAccount) return;
     let current = true;
+    api.getEmailPreview(selectedEmailKey)
+      .then((result) => {
+        if (current) setEmailPreview(result);
+      })
+      .catch(() => {
+        if (current) setEmailPreview({ error: 'Could not load the latest preview.' });
+      });
     api.getEmailFolders(selectedAccount)
       .then((result) => {
         if (current) setEmailFolders(result.folders || {});
@@ -443,24 +473,22 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [ai, td, cal, em, xt, cs] = await Promise.allSettled([
+      const [ai, td, cal, xt, cs] = await Promise.allSettled([
         api.getAiStatus(),
         api.getTodos(),
         api.getCalendar(),
-        refreshEmails(),
         api.getXuetangOverview(),
         api.getTodayCourses(),
       ]);
       if (ai.status === 'fulfilled') setAiStatus(ai.value);
       if (td.status === 'fulfilled') setTodos(td.value.todos || []);
       if (cal.status === 'fulfilled') setEvents(cal.value.events || []);
-      if (em.status === 'rejected') setEmailSyncErrors([em.reason.message]);
       if (xt.status === 'fulfilled') setXuetang(xt.value);
       if (cs.status === 'fulfilled') setCourses(cs.value);
     } catch (e) {
       console.error(e);
     }
-  }, [refreshEmails]);
+  }, []);
 
   useEffect(() => {
     loadAll();
@@ -499,20 +527,19 @@ export default function App() {
 
   const emailSyncInFlight = useRef(false);
   const handleSyncEmails = useCallback(async (inboxOnly = false) => {
-    if (inboxOnly && emailSyncInFlight.current) return;
-    if (!inboxOnly) emailSyncInFlight.current = true;
-    if (!inboxOnly) setSyncingEmails(true);
+    if (emailSyncInFlight.current) return;
+    emailSyncInFlight.current = true;
+    setSyncingEmails(true);
     try {
       const result = await api.syncEmails(inboxOnly);
-      if (!inboxOnly || result.errors?.length) setEmailSyncErrors(result.errors || []);
+      setEmailSyncErrors(result.errors || []);
       await refreshEmails();
+      setInboxReady(true);
     } catch (err) {
       setEmailSyncErrors([err.message]);
     } finally {
-      if (!inboxOnly) {
-        emailSyncInFlight.current = false;
-        setSyncingEmails(false);
-      }
+      emailSyncInFlight.current = false;
+      setSyncingEmails(false);
     }
   }, [refreshEmails]);
 
@@ -1442,17 +1469,18 @@ export default function App() {
                 onClick={() => {
                   setEmailFolders(null);
                   setSelectedEmailKey(em.uid_key);
-                  if (!em.is_read) handleMarkEmailRead(em);
+                  setEmailPreview(null);
                 }}
               >
-                <span className="mail-account">{em.account_email}</span>
+                <MailHeader message={em} />
+                <span className="mail-subject">{em.subject}</span>
                 <span className="mail-sender">{em.sender}</span>
-                <span className="mail-excerpt">{em.snippet || em.subject}</span>
+                {em.snippet && <span className="mail-excerpt">{em.snippet}</span>}
               </button>
             ))}
             {!emails.length && (
               <div className="empty">
-                {importantOnly && emailCounts.total ? 'No important messages in Inbox.' :
+                {!inboxReady ? 'Checking Inbox...' : importantOnly && emailCounts.total ? 'No important messages in Inbox.' :
                   accounts.length ? 'Inbox is empty. Tap Sync to check for new mail.' : 'Add an IMAP account in Settings, then tap Sync.'}
               </div>
             )}
@@ -1838,17 +1866,30 @@ export default function App() {
           <div className="modal mail-detail" role="dialog" aria-label="Email" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div className="item-main">
-                <div className="mail-account">{selectedEmail.account_email}</div>
-                <strong className="mail-sender">{selectedEmail.sender}</strong>
+                <MailHeader message={selectedEmail} detail />
+                <div className="mail-subject">{selectedEmail.subject}</div>
+                <div className="mail-sender">{selectedEmail.sender}</div>
               </div>
               <button className="btn-icon" aria-label="Close email" onClick={() => setSelectedEmailKey(null)}>
                 <X size={18} />
               </button>
             </div>
-            <div className="mail-subject">{selectedEmail.subject}</div>
-            {selectedEmail.snippet && <div className="mail-body">{selectedEmail.snippet}</div>}
+            <div className="mail-body">
+              {emailPreview?.body || selectedEmail.snippet ||
+                (emailPreview ? 'No readable message text.' : 'Loading preview…')}
+            </div>
+            {emailPreview?.error && <div className="error-box">{emailPreview.error}</div>}
             {emailSyncErrors.map((error, index) => <div key={index} className="error-box">{error}</div>)}
             <div className="mail-actions">
+              {!selectedEmail.is_read && (
+                <button
+                  className="btn"
+                  disabled={emailActionBusy === selectedEmail.uid_key}
+                  onClick={() => handleMarkEmailRead(selectedEmail)}
+                >
+                  Mark read
+                </button>
+              )}
               {!emailFolders ? (
                 <span>Checking folders…</span>
               ) : destinations.length ? (
@@ -1872,9 +1913,7 @@ export default function App() {
                     {destinations.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
                   </select>
                 </>
-              ) : (
-                <span>No available folders for this account.</span>
-              )}
+              ) : null}
             </div>
           </div>
         </div>

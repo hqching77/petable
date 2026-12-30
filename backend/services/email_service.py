@@ -38,9 +38,12 @@ class _VisibleText(HTMLParser):
         self.parts: list[str] = []
         self.hidden: list[str] = []
 
+    blocks = {"p", "div", "li", "tr", "section", "h1", "h2", "h3", "h4", "table", "blockquote"}
+
     def handle_starttag(self, tag, attrs):
-        if tag in ("br", "hr", "img", "input", "link", "meta", "source", "wbr"):
-            self.parts.append(" ")
+        if tag in ("br", "hr", "img", "input", "link", "meta", "source", "wbr", "area", "col", "embed"):
+            if not self.hidden:
+                self.parts.append("\n" if tag in ("br", "hr") else " ")
             return
         props = dict(attrs)
         if self.hidden or tag in ("head", "style", "script", "title", "template", "svg", "noscript") or (
@@ -48,7 +51,9 @@ class _VisibleText(HTMLParser):
                                            props.get("style") or "", re.I)
         ):
             self.hidden.append(tag)
-        elif tag in ("p", "div", "li", "td", "tr", "section", "h1", "h2", "h3", "table"):
+        elif tag in self.blocks:
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
             self.parts.append(" ")
 
     def handle_endtag(self, tag):
@@ -56,7 +61,9 @@ class _VisibleText(HTMLParser):
             if tag in self.hidden:
                 while self.hidden.pop() != tag:
                     pass
-        elif tag in ("p", "div", "li", "td", "tr", "section", "h1", "h2", "h3", "table"):
+        elif tag in self.blocks:
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
             self.parts.append(" ")
 
     def handle_data(self, data):
@@ -64,27 +71,33 @@ class _VisibleText(HTMLParser):
             self.parts.append(data)
 
 
-def _preview_text(body: str, html: bool = False) -> str:
-    if html or re.search(r"<(?:html|head|style|body|table|div|p|script)\b", body, re.I):
+def _preview_text(body: str, html: bool = False, limit: int = 500) -> str:
+    if html or re.search(r"<(?:html|head|style|body|table|div|p|script|span|br|a)\b", body, re.I):
         parser = _VisibleText()
         parser.feed(body)
         parser.close()
         body = "".join(parser.parts)
-    body = re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", body)
-    body = " ".join(body.split())
-    # Older previews can be truncated halfway through an inline stylesheet.
-    if re.search(r"@media\s|box-sizing\s*:|[\w.#*-]+\s*\{\s*[-\w]+\s*:", body, re.I):
+    body = re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad\u034f]", "", body)
+    # Legacy previews sometimes start with a stylesheet and end midway through a rule.
+    body = re.sub(r"(?is)<!--.*?-->|/\*.*?\*/", " ", body)
+    body = re.sub(r"(?im)(?:^|(?<=\}))\s*[^{}\n]{0,180}\{(?=\s*[-\w]+\s*:)[^{}]*(?:\}|$)", " ", body)
+    body = re.sub(r"(?i)@(?:import|charset)\s+[^;]+;", " ", body)
+    if re.search(r"@media\s|(?:box-sizing|text-size-adjust|mso-[\w-]+|border-collapse)\s*:|"
+                 r"[\w.#*-]+\s*\{\s*[-\w]+\s*:|(?:^|;)\s*(?:font-size|line-height|display|padding|margin)\s*:", body, re.I):
         return ""
-    return body[:500]
+    if limit <= 500:
+        return " ".join(body.split())[:limit]
+    lines = (" ".join(line.split()) for line in body.splitlines())
+    return "\n".join(line for line in lines if line)[:limit]
 
 
-def _extract_snippet(msg: Message) -> str:
+def _extract_snippet(msg: Message, limit: int = 500) -> str:
     if msg.get_content_disposition() == "attachment" or msg.get_filename():
         return ""
     if msg.get_content_maintype() == "multipart":
         parts = sorted(msg.get_payload(), key=lambda child: child.get_content_type() == "text/html")
         for part in parts:
-            text = _extract_snippet(part)
+            text = _extract_snippet(part, limit)
             if text:
                 return text
         return ""
@@ -92,10 +105,13 @@ def _extract_snippet(msg: Message) -> str:
         return ""
     payload = msg.get_payload(decode=True) or b""
     try:
-        text = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
+        charset = msg.get_content_charset() or "utf-8"
+        if charset.lower() in {"gb2312", "gbk"}:
+            charset = "gb18030"
+        text = payload.decode(charset, errors="replace")
     except LookupError:
         text = payload.decode("utf-8", errors="replace")
-    return _preview_text(text, html=msg.get_content_type() == "text/html")
+    return _preview_text(text, html=msg.get_content_type() == "text/html", limit=limit)
 
 
 def _parse_imap_list_line(line: bytes) -> str | None:
@@ -147,6 +163,19 @@ async def get_all_email_folders(account_email: str | None = None) -> dict[str, l
     return {acc["email"]: folders for acc, folders in zip(accounts, lists)}
 
 
+def _inbox_uids(mail: imaplib.IMAP4_SSL, account: dict[str, Any]) -> list[bytes]:
+    """Gmail's INBOX spans all tabs. Other IMAP accounts use their selected INBOX."""
+    host = account["imap_host"].strip().lower().rstrip(".")
+    gmail = host in {"imap.gmail.com", "imap.googlemail.com"} or b"X-GM-EXT-1" in mail.capabilities
+    criteria = ["UNDELETED"]
+    if gmail:
+        criteria.extend(["X-GM-RAW", '"in:inbox category:primary"'])
+    status, data = mail.uid("search", None, *criteria)
+    if status != "OK" or not data or not isinstance(data[0], bytes):
+        raise RuntimeError("Cannot list Gmail Primary" if gmail else "Cannot list INBOX messages")
+    return data[0].split()
+
+
 def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[dict[str, Any]], set[str], dict[str, bool], list[str], str | None]:
     items: list[dict[str, Any]] = []
     inbox_uid_keys: set[str] = set()
@@ -159,16 +188,19 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
             folders = _listed_folders(mail)
         if mail.select("INBOX", readonly=True)[0] != "OK":
             raise RuntimeError("Cannot open INBOX")
-        status, data = mail.uid("search", None, "UNDELETED")
-        if status != "OK" or not data or not isinstance(data[0], bytes):
-            raise RuntimeError("Cannot list INBOX messages")
-        if not data[0]:
-            mail.logout()
-            return [], inbox_uid_keys, seen_map, folders, None
+        all_uids = _inbox_uids(mail, account)
+        for uid in all_uids:
+            inbox_uid_keys.add(f"{account['email']}::{uid.decode('ascii')}")
 
-        all_uids = data[0].split()
-        for u in all_uids:
-            inbox_uid_keys.add(f"{account['email']}::{u.decode('ascii', errors='ignore')}")
+        # Refresh read flags even when the dashboard is only checking membership.
+        if all_uids:
+            status, data = mail.uid("search", None, "UNDELETED", "UNSEEN")
+            if status == "OK" and data and isinstance(data[0], bytes):
+                unread = set(data[0].split())
+                seen_map = {
+                    f"{account['email']}::{uid.decode('ascii')}": uid not in unread
+                    for uid in all_uids
+                }
 
         uids = all_uids[-limit:] if limit > 0 else []
         if limit > 0:
@@ -193,7 +225,7 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
             raw_bytes = msg_data[0][1] if isinstance(msg_data[0], tuple) else None
             if not isinstance(raw_bytes, bytes):
                 continue
-            is_seen = b"\\Seen" in meta_bytes
+            is_seen = b"\\seen" in meta_bytes.lower()
             seen_map[uid_key] = is_seen
             msg = email.message_from_bytes(raw_bytes)
             sender = _decode_mime(msg.get("From"))
@@ -271,7 +303,7 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
             cached = {
                 row["uid_key"]: row
                 for row in conn.execute(
-                    "SELECT uid_key, classifier, classification_context, snippet FROM email_cache WHERE account_email = ?",
+                    "SELECT uid_key, classifier, classification_context FROM email_cache WHERE account_email = ?",
                     (acc["email"],),
                 )
             }
@@ -286,9 +318,12 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
         context = json.dumps([sorted(folders), providers])
         for item in raw_items:
             previous = cached.get(item["uid_key"])
-            if previous and previous["snippet"] != item["snippet"]:
+            if previous:
                 with get_db() as conn:
-                    conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?", (item["snippet"], item["uid_key"]))
+                    conn.execute(
+                        "UPDATE email_cache SET sender = ?, subject = ?, date = ?, snippet = ? WHERE uid_key = ?",
+                        (item["sender"], item["subject"], item["date"], item["snippet"], item["uid_key"]),
+                    )
             if previous and previous["classification_context"] == context:
                 if previous["classifier"] != "Rules" or len(failed) >= len(providers):
                     continue
@@ -319,6 +354,39 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                 new_count += 1
 
     return {"synced_new": new_count, "accounts_checked": len(accounts), "errors": errors}
+
+
+def _read_preview(account: dict[str, Any], uid: str) -> str:
+    with imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15) as mail:
+        mail.login(account["username"], account["password"])
+        if mail.select("INBOX", readonly=True)[0] != "OK":
+            raise RuntimeError("Cannot open Inbox")
+        status, data = mail.uid("fetch", uid, "(BODY.PEEK[])")
+        if status == "OK":
+            for part in data or []:
+                if isinstance(part, tuple) and isinstance(part[1], bytes):
+                    return _extract_snippet(email.message_from_bytes(part[1]), limit=12000)
+    return ""
+
+
+async def get_email_preview(uid_key: str) -> dict[str, Any]:
+    with get_db() as conn:
+        row = conn.execute(
+            """SELECT a.*, m.snippet FROM email_cache m JOIN email_accounts a ON a.email = m.account_email
+               WHERE m.uid_key = ? AND a.enabled = 1 AND m.folder = 'INBOX' COLLATE NOCASE""",
+            (uid_key,),
+        ).fetchone()
+    if not row:
+        return {"body": "", "error": "This message is no longer in the Inbox."}
+    uid = uid_key.rsplit("::", 1)[-1]
+    try:
+        body = await asyncio.to_thread(_read_preview, dict(row), uid)
+    except (OSError, imaplib.IMAP4.error, RuntimeError, ValueError):
+        return {"body": _preview_text(row["snippet"] or ""), "error": "Could not load the latest preview."}
+    if body:
+        with get_db() as conn:
+            conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?", (" ".join(body.split())[:500], uid_key))
+    return {"body": body}
 
 
 def _mark_read_imap(account: dict[str, Any], folder: str, uid: str) -> tuple[bool, str]:
@@ -408,7 +476,7 @@ async def move_email_to_folder(uid_key: str, target_folder: str) -> dict[str, An
     return {"ok": ok, "message": msg, "folder": target}
 
 
-def get_cached_emails(important_only: bool = True, limit: int = 40) -> dict[str, Any]:
+def get_cached_emails(important_only: bool = False, limit: int = 40) -> dict[str, Any]:
     inbox = """
         FROM email_cache AS m
         JOIN email_accounts AS a ON a.email = m.account_email
@@ -416,9 +484,9 @@ def get_cached_emails(important_only: bool = True, limit: int = 40) -> dict[str,
     """
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT m.uid_key, m.account_email, m.sender, m.subject, m.date, m.snippet,
+            """SELECT m.uid_key, m.account_email, a.label AS account_label, m.sender, m.subject, m.date, m.snippet,
                       m.is_important, m.is_read, m.folder, m.recommended_folder"""
-            + inbox + " AND (? = 0 OR m.is_important = 1) ORDER BY m.date DESC, m.fetched_at DESC LIMIT ?",
+            + inbox + " AND (? = 0 OR m.is_important = 1) ORDER BY COALESCE(julianday(m.date), julianday(m.fetched_at, 'utc')) DESC, m.uid_key DESC LIMIT ?",
             (int(important_only), limit),
         ).fetchall()
         counts = conn.execute(
@@ -427,4 +495,5 @@ def get_cached_emails(important_only: bool = True, limit: int = 40) -> dict[str,
     emails = [dict(row) for row in rows]
     for message in emails:
         message["snippet"] = _preview_text(message["snippet"] or "")
+        message["account_label"] = (message["account_label"] or "").strip() or "Mail"
     return {"emails": emails, "counts": dict(counts)}

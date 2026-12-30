@@ -60,8 +60,9 @@ export const api = {
     ),
 
   // Emails
-  getEmails: (importantOnly = true) =>
+  getEmails: (importantOnly = false) =>
     request(`/api/emails?important_only=${importantOnly ? 'true' : 'false'}`),
+  getEmailPreview: (key) => request('/api/emails/preview/' + encodeURIComponent(key)),
   getEmailFolders: (email) => request('/api/emails/folders?account_email=' + encodeURIComponent(email)),
   syncEmails: (inboxOnly = false) => request(inboxOnly ? '/api/emails/sync?inbox_only=true' : '/api/emails/sync', { method: 'POST' }),
   markEmailRead: (uidKey) =>

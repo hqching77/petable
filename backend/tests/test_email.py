@@ -49,12 +49,85 @@ class MailTests(unittest.IsolatedAsyncioTestCase):
             mail = client.return_value
             mail.list.return_value = ("OK", [])
             mail.select.return_value = ("OK", [b"1"])
-            mail.uid.return_value = ("OK", [b"101"])
-            items, keys, _, _, error = email_service._fetch_account_raw(account, 0)
+            mail.uid.side_effect = [("OK", [b"101"]), ("OK", [b""])]
+            items, keys, flags, _, error = email_service._fetch_account_raw(account, 0)
             self.assertIsNone(error)
             self.assertEqual(items, [])
             self.assertEqual(keys, {"me@test.com::101"})
-            mail.uid.assert_called_once_with("search", None, "UNDELETED")
+            self.assertEqual(flags, {"me@test.com::101": True})
+            self.assertEqual(mail.uid.call_args_list[0].args, ("search", None, "UNDELETED"))
+            self.assertEqual(mail.uid.call_args_list[1].args, ("search", None, "UNDELETED", "UNSEEN"))
+
+    def test_primary_and_inbox_search_are_distinct(self):
+        mail = MagicMock(capabilities=())
+        mail.uid.return_value = ("OK", [b"22 23"])
+        self.assertEqual(email_service._inbox_uids(mail, {"imap_host": "imap.gmail.com"}), [b"22", b"23"])
+        mail.uid.assert_called_once_with("search", None, "UNDELETED", "X-GM-RAW", '"in:inbox category:primary"')
+        mail.uid.reset_mock()
+        mail.uid.return_value = ("OK", [b"33"])
+        self.assertEqual(email_service._inbox_uids(mail, {"imap_host": "imap.tsinghua.edu.cn"}), [b"33"])
+        mail.uid.assert_called_once_with("search", None, "UNDELETED")
+        mail.uid.return_value = ("NO", [None])
+        with self.assertRaises(RuntimeError):
+            email_service._inbox_uids(mail, {"imap_host": "imap.gmail.com"})
+
+    async def test_dashboard_matches_primary_and_thu(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(db, "DB_PATH", Path(directory) / "test.db"))
+        db.init_db()
+        with db.get_db() as conn:
+            for label, host in (("Gmail", "imap.gmail.com"), ("THU", "imap.tsinghua.edu.cn")):
+                address = label.lower() + "@test.com"
+                conn.execute("""INSERT INTO email_accounts (label,email,imap_host,username,password)
+                                VALUES (?,?,?,?,?)""", (label, address, host, "user", "example"))
+            for name, uid, date, folder in (
+                ("gmail", 11, "2026-12-30T23:00+08:00", "INBOX"),
+                ("gmail", 12, "2026-12-30T12:10+00:00", "INBOX"),
+                ("gmail", 13, "2026-12-30T20:26+08:00", "INBOX"),
+                ("thu", 14, "2026-12-30T21:00+08:00", "Important"),
+                ("thu", 15, "2026-12-30T18:42+08:00", "INBOX"),
+            ):
+                addr = name + "@test.com"
+                conn.execute("""INSERT INTO email_cache
+                             (uid_key,account_email,sender,subject,date,folder,snippet,is_read)
+                             VALUES (?,?,?,?,?,?,?,?)""",
+                             (f"{addr}::{uid}", addr, "Sender", f"Message {uid}", date, folder,
+                              '96 *{box-sizing:border-box} .desktop_hide{display:', int(uid == 12)))
+
+        def inbox(host, *args, **kwargs):
+            mail = MagicMock(capabilities=())
+            mail.select.return_value = ("OK", [b"3"])
+            if host == "imap.gmail.com":
+                mail.uid.side_effect = [("OK", [b"12 13"]), ("OK", [b"11 12"])]
+            else:
+                mail.uid.side_effect = [("OK", [b"15"]), ("OK", [b""])]
+            return mail
+
+        with patch.object(email_service.imaplib, "IMAP4_SSL", side_effect=inbox):
+            response = await email_service.sync_emails(limit_per_account=0)
+        self.assertEqual(response["errors"], [])
+        result = email_service.get_cached_emails(False)
+        self.assertEqual(result["counts"]["total"], 3)
+        messages = result["emails"]
+        self.assertEqual([(m["account_label"], m["is_read"], m["subject"]) for m in messages], [
+            ("Gmail", 1, "Message 13"), ("Gmail", 0, "Message 12"), ("THU", 1, "Message 15"),
+        ])
+        self.assertTrue(all(not m["snippet"] for m in messages))
+
+        html = EmailMessage()
+        html.set_content("""<head><style>96 *{box-sizing:border-box} .mobile {display:none}</style></head>
+            <div style="display:none">secret</div><p>Stay alert.</p><p>Check your account.</p>""", subtype="html")
+        with patch.object(email_service.imaplib, "IMAP4_SSL") as client:
+            mail = client.return_value.__enter__.return_value
+            mail.select.return_value = ("OK", [b"2"])
+            mail.uid.return_value = ("OK", [(b"1 (UID 12 BODY[]", html.as_bytes())])
+            preview = await email_service.get_email_preview(messages[1]["uid_key"])
+            self.assertEqual(preview["body"], "Stay alert.\nCheck your account.")
+            mail.select.assert_called_once_with("INBOX", readonly=True)
+            mail.uid.assert_called_once_with("fetch", "12", "(BODY.PEEK[])")
+        repaired = email_service.get_cached_emails(False)["emails"][1]
+        self.assertEqual(repaired["snippet"], "Stay alert. Check your account.")
+        self.assertFalse(repaired["is_read"])
 
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"GEMINI_API_KEY": "", "OPENAI_API_KEY": ""}))
@@ -105,20 +178,20 @@ class MailTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(email_service, "_fetch_account_raw", return_value=(items, keys, {}, folders, None)), \
                 patch.object(email_service, "_move_folder_imap") as move:
             await email_service.sync_emails()
-            important = email_service.get_cached_emails()
+            important = email_service.get_cached_emails(True)
             self.assertEqual(important["counts"], {"total": 3, "important": 1})
             self.assertEqual(len(important["emails"]), 1)
             self.assertEqual(important["emails"][0]["recommended_folder"], "Finance")
             self.assertEqual(len(email_service.get_cached_emails(False)["emails"]), 3)
             folders.remove("Finance")
             await email_service.sync_emails()
-            self.assertIsNone(email_service.get_cached_emails()["emails"][0]["recommended_folder"])
+            self.assertIsNone(email_service.get_cached_emails(True)["emails"][0]["recommended_folder"])
             move.assert_not_called()
             with db.get_db() as conn:
                 conn.execute("UPDATE email_cache SET is_read=1 WHERE uid_key=?", (items[1]["uid_key"],))
                 conn.execute("UPDATE email_cache SET folder='Other' WHERE uid_key=?", (items[0]["uid_key"],))
-            self.assertEqual(email_service.get_cached_emails()["counts"], {"total": 2, "important": 0})
-            self.assertEqual(email_service.get_cached_emails()["emails"], [])
+            self.assertEqual(email_service.get_cached_emails(True)["counts"], {"total": 2, "important": 0})
+            self.assertEqual(email_service.get_cached_emails(True)["emails"], [])
             keys.remove(items[2]["uid_key"])
             items.clear()
             await email_service.sync_emails(limit_per_account=0)

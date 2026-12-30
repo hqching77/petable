@@ -19,6 +19,7 @@ from services.ai_status_service import get_ai_status, update_remote_ai_status  #
 from services.email_service import (  # noqa: E402
     get_all_email_folders,
     get_cached_emails,
+    get_email_preview,
     mark_email_read,
     move_email_to_folder,
     sync_emails,
@@ -463,7 +464,7 @@ async def test_saved_email_account(account_id: int):
 
 
 @app.get("/api/emails")
-def list_emails(important_only: bool = True):
+def list_emails(important_only: bool = False):
     return get_cached_emails(important_only=important_only)
 
 
@@ -477,6 +478,11 @@ async def trigger_email_sync(inbox_only: bool = False):
     if inbox_only:
         return await sync_emails(limit_per_account=0)
     return await sync_emails()
+
+
+@app.get("/api/emails/preview/{uid_key:path}")
+async def preview_email(uid_key: str):
+    return await get_email_preview(uid_key)
 
 
 @app.post("/api/emails/read/{uid_key:path}")
