@@ -262,6 +262,31 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
             existing_keys.add(item["uid_key"])
             new_count += 1
 
+        # Backfill AI folder recommendations for existing INBOX emails missing one
+        if folders:
+            with get_db() as conn:
+                missing = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT uid_key, sender, subject, snippet FROM email_cache WHERE account_email = ? AND folder = 'INBOX' AND (recommended_folder IS NULL OR recommended_folder = '') LIMIT 15",
+                        (acc["email"],),
+                    ).fetchall()
+                ]
+            for m in missing:
+                verdict = await classify_email(m["sender"], m["subject"], m["snippet"] or "", folders)
+                if verdict.get("recommended_folder"):
+                    with get_db() as conn:
+                        conn.execute(
+                            "UPDATE email_cache SET recommended_folder = ?, is_important = ?, summary = ?, category = ? WHERE uid_key = ?",
+                            (
+                                verdict["recommended_folder"],
+                                1 if verdict["is_important"] else 0,
+                                verdict["summary"],
+                                verdict["category"],
+                                m["uid_key"],
+                            ),
+                        )
+
     return {"synced_new": new_count, "accounts_checked": len(accounts), "errors": errors}
 
 
