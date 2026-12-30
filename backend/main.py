@@ -86,6 +86,16 @@ class VoiceParseRequest(BaseModel):
     auto_create: bool = True
 
 
+class CourseSkipRequest(BaseModel):
+    course_key: str
+
+
+class AiReplyRequest(BaseModel):
+    session_id: str
+    agent: str
+    text: str
+
+
 # --- Health ---
 @app.get("/api/health")
 def health():
@@ -175,6 +185,20 @@ async def xuetang_overview():
 @app.get("/api/xuetang/courses/today")
 async def xuetang_courses_today(date: str | None = None):
     return await get_today_courses(date)
+
+
+@app.post("/api/xuetang/courses/skip")
+def skip_course(body: CourseSkipRequest):
+    with get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO skipped_courses (course_key) VALUES (?)", (body.course_key,))
+    return {"ok": True}
+
+
+@app.delete("/api/xuetang/courses/skip/{course_key:path}")
+def unskip_course(course_key: str):
+    with get_db() as conn:
+        conn.execute("DELETE FROM skipped_courses WHERE course_key = ?", (course_key,))
+    return {"ok": True}
 
 
 @app.post("/api/xuetang/homeworks")
@@ -296,6 +320,32 @@ def read_ai_status():
 @app.post("/api/ai-status/report")
 def report_ai_status(payload: dict[str, Any]):
     return update_remote_ai_status(payload)
+
+
+@app.post("/api/ai-status/reply")
+def create_ai_reply(body: AiReplyRequest):
+    with get_db() as conn:
+        cur = conn.execute(
+            "INSERT INTO ai_replies (session_id, agent, text) VALUES (?, ?, ?)",
+            (body.session_id, body.agent, body.text.strip()),
+        )
+        row = conn.execute("SELECT * FROM ai_replies WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return {"reply": dict(row)}
+
+
+@app.get("/api/ai-status/replies")
+def list_ai_replies(session_id: str | None = None):
+    with get_db() as conn:
+        if session_id:
+            rows = conn.execute(
+                "SELECT * FROM ai_replies WHERE session_id = ? ORDER BY id DESC LIMIT 20",
+                (session_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM ai_replies ORDER BY id DESC LIMIT 30"
+            ).fetchall()
+        return {"replies": [dict(r) for r in rows]}
 
 
 # --- Voice Command ---

@@ -15,10 +15,18 @@ async function request(path, options = {}) {
 export const api = {
   // AI Status
   getAiStatus: () => request('/api/ai-status'),
+  sendAiReply: (data) =>
+    request('/api/ai-status/reply', { method: 'POST', body: JSON.stringify(data) }),
+  getAiReplies: (sessionId) =>
+    request(`/api/ai-status/replies?session_id=${encodeURIComponent(sessionId)}`),
 
   // Xuetang
   getXuetangOverview: () => request('/api/xuetang/overview'),
   getTodayCourses: () => request('/api/xuetang/courses/today'),
+  skipCourse: (course_key) =>
+    request('/api/xuetang/courses/skip', { method: 'POST', body: JSON.stringify({ course_key }) }),
+  unskipCourse: (course_key) =>
+    request(`/api/xuetang/courses/skip/${encodeURIComponent(course_key)}`, { method: 'DELETE' }),
   addCustomHomework: (data) =>
     request('/api/xuetang/homeworks', { method: 'POST', body: JSON.stringify(data) }),
   updateCustomHomework: (id, data) =>

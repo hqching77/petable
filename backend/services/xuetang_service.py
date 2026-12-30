@@ -154,18 +154,29 @@ async def get_today_courses(date_str: str | None = None) -> dict[str, Any]:
             "error": res.get("error"),
         }
 
+    with get_db() as conn:
+        skipped_keys = {
+            r["course_key"]
+            for r in conn.execute("SELECT course_key FROM skipped_courses").fetchall()
+        }
+
     data = res.get("data") or {}
     raw_items = data if isinstance(data, list) else (data.get("items") or data.get("events") or data.get("courses") or [])
     courses = []
     for item in raw_items:
+        course_name = item.get("course_name") or item.get("course") or item.get("title") or "Course"
+        start_time = item.get("start_time") or item.get("start") or ""
+        course_key = f"{course_name}::{start_time}".strip()
         courses.append(
             {
-                "course": item.get("course_name") or item.get("course") or item.get("title") or "Course",
-                "start_time": item.get("start_time") or item.get("start") or "",
+                "course_key": course_key,
+                "course": course_name,
+                "start_time": start_time,
                 "end_time": item.get("end_time") or item.get("end") or "",
                 "room": item.get("location") or item.get("room") or "",
                 "status": item.get("status") or "",
                 "date": item.get("date") or target,
+                "skipped": course_key in skipped_keys,
             }
         )
 

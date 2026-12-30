@@ -1,6 +1,8 @@
 import json
+import re
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -11,46 +13,21 @@ _REMOTE_UPDATED_AT: float = 0.0
 _REMOTE_TTL_SECONDS = 120.0
 
 
-def _latest_mtime(paths: list[Path]) -> float:
-    latest = 0.0
-    for p in paths:
-        if not p.exists():
-            continue
-        try:
-            if p.is_file():
-                latest = max(latest, p.stat().st_mtime)
-            elif p.is_dir():
-                latest = max(latest, p.stat().st_mtime)
-                for child in list(p.iterdir())[:40]:
-                    try:
-                        latest = max(latest, child.stat().st_mtime)
-                    except OSError:
-                        pass
-        except OSError:
-            pass
-    return latest
+def _first_sentence(text: str | None) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    m = re.match(r"^(.+?[.!?。！？])(?:\s|$)", cleaned)
+    if m and len(m.group(1)) >= 6:
+        return m.group(1)[:140]
+    return cleaned[:140]
 
 
-def _tail_jsonl_text(path: Path, keys: tuple[str, ...]) -> str | None:
-    if not path.exists():
-        return None
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        for line in reversed(lines[-20:]):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                for k in keys:
-                    val = obj.get(k)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()[:100]
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        return None
-    return None
+def _dir_basename(path_str: str | None) -> str:
+    if not path_str:
+        return ""
+    p = path_str.replace("\\", "/").rstrip("/")
+    return p.split("/")[-1] if p else ""
 
 
 def _running_process_names() -> set[str]:
@@ -76,66 +53,224 @@ def _status_from_activity(last_ts: float, is_running: bool) -> str:
     return "offline"
 
 
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                t = item.get("text") or item.get("output_text") or item.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "\n".join(p.strip() for p in parts if p and p.strip()).strip()
+    return ""
+
+
+def _collect_codex_sessions(codex_dir: Path, is_running: bool) -> list[dict[str, Any]]:
+    sessions: list[dict[str, Any]] = []
+    if not codex_dir.exists():
+        return sessions
+
+    # Map session id -> thread_name from session_index.jsonl
+    index_names: dict[str, str] = {}
+    idx_file = codex_dir / "session_index.jsonl"
+    if idx_file.exists():
+        try:
+            for line in idx_file.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
+                try:
+                    obj = json.loads(line)
+                    sid = str(obj.get("id") or obj.get("session_id") or "")
+                    name = str(obj.get("thread_name") or obj.get("title") or "").strip()
+                    if sid and name:
+                        index_names[sid] = name
+                except json.JSONDecodeError:
+                    pass
+        except OSError:
+            pass
+
+    sessions_root = codex_dir / "sessions"
+    if not sessions_root.exists():
+        return sessions
+
+    try:
+        files = sorted(sessions_root.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
+    except OSError:
+        files = []
+
+    for f in files:
+        try:
+            mtime = f.stat().st_mtime
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        cwd = ""
+        sid = f.stem
+        last_reply = ""
+        for line in lines[:25]:
+            try:
+                obj = json.loads(line)
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+                if not cwd and isinstance(payload, dict) and payload.get("cwd"):
+                    cwd = str(payload["cwd"])
+                if isinstance(payload, dict) and payload.get("id") and obj.get("type") == "session_meta":
+                    sid = str(payload["id"])
+            except json.JSONDecodeError:
+                pass
+
+        for line in reversed(lines[-120:]):
+            try:
+                obj = json.loads(line)
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+                if not isinstance(payload, dict):
+                    continue
+                role = payload.get("role") or obj.get("role")
+                ev_type = payload.get("type") or obj.get("type")
+                if role == "assistant" or ev_type in ("agent_message", "assistant_message"):
+                    txt = _extract_text_from_content(payload.get("content") or payload.get("message") or payload.get("text"))
+                    if txt:
+                        last_reply = txt[:4000]
+                        break
+            except json.JSONDecodeError:
+                pass
+
+        sessions.append(
+            {
+                "id": f"codex:{sid}",
+                "agent": "Codex (VSCode)",
+                "agent_id": "codex-vscode",
+                "directory": _dir_basename(cwd) or "codex",
+                "cwd": cwd,
+                "session_name": index_names.get(sid) or _dir_basename(cwd) or sid[:12],
+                "status": _status_from_activity(mtime, is_running),
+                "last_active": datetime.fromtimestamp(mtime).isoformat(timespec="minutes"),
+                "summary": _first_sentence(last_reply) or "Active Codex session",
+                "full_reply": last_reply or "No assistant reply recorded yet.",
+            }
+        )
+    return sessions
+
+
+def _collect_agy_sessions(agy_dir: Path, is_running: bool) -> list[dict[str, Any]]:
+    sessions: list[dict[str, Any]] = []
+    brain_root = agy_dir / "brain"
+    if not brain_root.exists():
+        return sessions
+
+    try:
+        tfiles = sorted(
+            brain_root.rglob("transcript.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:5]
+    except OSError:
+        tfiles = []
+
+    for tf in tfiles:
+        try:
+            mtime = tf.stat().st_mtime
+            lines = tf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        conv_id = tf.parent.parent.parent.name if len(tf.parents) >= 3 else tf.parent.name
+        cwd = ""
+        last_reply = ""
+        first_user = ""
+
+        for line in lines[:20]:
+            if not cwd:
+                m = re.search(r"([A-Za-z]:\\[^\s\"'<>]+|/[^\s\"'<>]+)", line)
+                if m and "antigravity-cli" not in m.group(1):
+                    cwd = m.group(1)
+            try:
+                obj = json.loads(line)
+                if not first_user and obj.get("role") == "user":
+                    t = _extract_text_from_content(obj.get("content") or obj.get("text"))
+                    if t:
+                        first_user = t[:60]
+            except json.JSONDecodeError:
+                pass
+
+        for line in reversed(lines[-100:]):
+            try:
+                obj = json.loads(line)
+                role = str(obj.get("role") or obj.get("author") or "").lower()
+                if role in ("model", "assistant"):
+                    txt = _extract_text_from_content(obj.get("content") or obj.get("text") or obj.get("parts"))
+                    if txt:
+                        last_reply = txt[:4000]
+                        break
+            except json.JSONDecodeError:
+                pass
+
+        sessions.append(
+            {
+                "id": f"agy:{conv_id}",
+                "agent": "Antigravity CLI",
+                "agent_id": "antigravity-cli",
+                "directory": _dir_basename(cwd) or "antigravity",
+                "cwd": cwd,
+                "session_name": first_user or conv_id[:10],
+                "status": _status_from_activity(mtime, is_running),
+                "last_active": datetime.fromtimestamp(mtime).isoformat(timespec="minutes"),
+                "summary": _first_sentence(last_reply) or "Active Antigravity session",
+                "full_reply": last_reply or "No assistant reply recorded yet.",
+            }
+        )
+    return sessions
+
+
+def _apply_display_names(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # If multiple sessions share the same directory, show session_name; otherwise show directory
+    dir_counts = Counter(s.get("directory") or "" for s in sessions)
+    for s in sessions:
+        d = s.get("directory") or ""
+        if d and dir_counts[d] == 1:
+            s["display_name"] = d
+        else:
+            s["display_name"] = s.get("session_name") or d or s["id"]
+    return sessions
+
+
 def collect_local_ai_status() -> dict[str, Any]:
     home = Path.home()
     procs = _running_process_names()
 
-    # 1. Antigravity CLI
-    agy_dir = home / ".gemini" / "antigravity-cli"
-    agy_mtime = _latest_mtime(
-        [
-            agy_dir / "history.jsonl",
-            agy_dir / "conversations",
-            agy_dir / "brain",
-            agy_dir / "cli.log",
-        ]
-    )
     agy_running = any(p in procs for p in ("antigravity", "agy", "antigravity-cli"))
-    agy_last_task = _tail_jsonl_text(
-        agy_dir / "history.jsonl",
-        ("prompt", "text", "message", "title", "command", "input"),
-    )
-    agy_status = _status_from_activity(agy_mtime, agy_running)
-
-    # 2. Codex in VSCode
-    codex_dir = home / ".codex"
-    codex_mtime = _latest_mtime(
-        [
-            codex_dir / "session_index.jsonl",
-            codex_dir / "history.jsonl",
-            codex_dir / "sessions",
-            codex_dir / "state_5.sqlite-wal",
-        ]
-    )
     codex_running = any(p in procs for p in ("codex", "code"))
-    codex_last_task = _tail_jsonl_text(
-        codex_dir / "session_index.jsonl",
-        ("thread_name", "title", "summary", "prompt"),
-    ) or _tail_jsonl_text(
-        codex_dir / "history.jsonl",
-        ("text", "prompt", "message"),
-    )
-    codex_status = _status_from_activity(codex_mtime, codex_running)
+
+    agy_sessions = _collect_agy_sessions(home / ".gemini" / "antigravity-cli", agy_running)
+    codex_sessions = _collect_codex_sessions(home / ".codex", codex_running)
+    all_sessions = _apply_display_names(agy_sessions + codex_sessions)
+    all_sessions.sort(key=lambda s: s.get("last_active") or "", reverse=True)
+
+    agy_top = agy_sessions[0] if agy_sessions else None
+    codex_top = codex_sessions[0] if codex_sessions else None
 
     return {
         "source": "local",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "sessions": all_sessions[:8],
         "agents": [
             {
                 "id": "antigravity-cli",
                 "name": "Antigravity CLI",
-                "status": agy_status,
+                "status": agy_top["status"] if agy_top else ("idle" if agy_running else "offline"),
                 "process_running": agy_running,
-                "last_active": datetime.fromtimestamp(agy_mtime).isoformat(timespec="minutes") if agy_mtime > 0 else None,
-                "last_task": agy_last_task or ("Detected local state" if agy_dir.exists() else "Not found on this machine"),
+                "last_active": agy_top["last_active"] if agy_top else None,
+                "last_task": agy_top["summary"] if agy_top else "No active session",
             },
             {
                 "id": "codex-vscode",
                 "name": "Codex (VSCode)",
-                "status": codex_status,
+                "status": codex_top["status"] if codex_top else ("idle" if codex_running else "offline"),
                 "process_running": codex_running,
-                "last_active": datetime.fromtimestamp(codex_mtime).isoformat(timespec="minutes") if codex_mtime > 0 else None,
-                "last_task": codex_last_task or ("Detected local state" if codex_dir.exists() else "Not found on this machine"),
+                "last_active": codex_top["last_active"] if codex_top else None,
+                "last_task": codex_top["summary"] if codex_top else "No active session",
             },
         ],
     }
