@@ -154,6 +154,25 @@ def _collect_codex_sessions(codex_dir: Path, is_running: bool) -> list[dict[str,
     return sessions
 
 
+def _extract_project_dir(text: str) -> str:
+    # Unescape JSON-style double backslashes and ignore \n / \r
+    clean = text.replace("\\\\", "/").replace("\\n", " ").replace("\\r", " ")
+    for m in re.finditer(r"([A-Za-z]:/[^\"'<>\s\)\]\\,;]+)", clean):
+        raw = m.group(1).rstrip("/")
+        low = raw.lower()
+        if any(skip in low for skip in (".gemini", ".local", "antigravity-cli", "appdata", "program files", "windows/system32")):
+            continue
+        parts = [p for p in raw.split("/") if p]
+        for idx, part in enumerate(parts):
+            if part.lower() in ("2025", "2026", "2027", "projects", "repos", "code", "workspace") and idx + 1 < len(parts):
+                return parts[idx + 1]
+        if len(parts) >= 2 and "." in parts[-1]:
+            return parts[-2]
+        if parts:
+            return parts[-1]
+    return ""
+
+
 def _collect_agy_sessions(agy_dir: Path, is_running: bool) -> list[dict[str, Any]]:
     sessions: list[dict[str, Any]] = []
     brain_root = agy_dir / "brain"
@@ -177,31 +196,32 @@ def _collect_agy_sessions(agy_dir: Path, is_running: bool) -> list[dict[str, Any
             continue
 
         conv_id = tf.parent.parent.parent.name if len(tf.parents) >= 3 else tf.parent.name
-        cwd = ""
+        project_dir = ""
         last_reply = ""
         first_user = ""
 
-        for line in lines[:20]:
-            if not cwd:
-                m = re.search(r"([A-Za-z]:\\[^\s\"'<>]+|/[^\s\"'<>]+)", line)
-                if m and "antigravity-cli" not in m.group(1):
-                    cwd = m.group(1)
+        for line in lines[:40]:
+            if not project_dir:
+                project_dir = _extract_project_dir(line)
             try:
                 obj = json.loads(line)
-                if not first_user and obj.get("role") == "user":
-                    t = _extract_text_from_content(obj.get("content") or obj.get("text"))
-                    if t:
-                        first_user = t[:60]
+                if not first_user and obj.get("type") == "USER_INPUT":
+                    raw_u = _extract_text_from_content(obj.get("content"))
+                    m_req = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_u, re.DOTALL)
+                    clean_u = (m_req.group(1) if m_req else raw_u).strip()
+                    if clean_u:
+                        first_user = clean_u.splitlines()[0][:60]
             except json.JSONDecodeError:
                 pass
 
         for line in reversed(lines[-100:]):
+            if not project_dir:
+                project_dir = _extract_project_dir(line)
             try:
                 obj = json.loads(line)
-                role = str(obj.get("role") or obj.get("author") or "").lower()
-                if role in ("model", "assistant"):
-                    txt = _extract_text_from_content(obj.get("content") or obj.get("text") or obj.get("parts"))
-                    if txt:
+                if obj.get("type") == "PLANNER_RESPONSE" or str(obj.get("source") or "").upper() == "MODEL":
+                    txt = _extract_text_from_content(obj.get("content"))
+                    if txt and not txt.startswith("Created At:"):
                         last_reply = txt[:4000]
                         break
             except json.JSONDecodeError:
@@ -212,8 +232,8 @@ def _collect_agy_sessions(agy_dir: Path, is_running: bool) -> list[dict[str, Any
                 "id": f"agy:{conv_id}",
                 "agent": "Antigravity CLI",
                 "agent_id": "antigravity-cli",
-                "directory": _dir_basename(cwd) or "antigravity",
-                "cwd": cwd,
+                "directory": project_dir or "antigravity",
+                "cwd": project_dir,
                 "session_name": first_user or conv_id[:10],
                 "status": _status_from_activity(mtime, is_running),
                 "last_active": datetime.fromtimestamp(mtime).isoformat(timespec="minutes"),
