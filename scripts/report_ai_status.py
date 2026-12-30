@@ -161,7 +161,8 @@ def _inspect_agy_transcript(transcript_path: Path) -> dict[str, Any]:
         elif step_type == "PLANNER_RESPONSE" and not info["last_reply"]:
             content = obj.get("content")
             if isinstance(content, str) and content.strip():
-                info["last_reply"] = _clean_text(content, 110)
+                info["last_reply"] = _clean_text(content, 140)
+                info["full_reply"] = content.strip()[:4000]
 
     if last_step:
         stype = str(last_step.get("type") or "")
@@ -242,12 +243,19 @@ def collect_agy_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[str
                         "id": f"agy:{cid}",
                         "agent_id": "antigravity-cli",
                         "agent_name": "AGY",
+                        "agent": "Antigravity CLI",
                         "title": title,
+                        "display_name": title,
                         "workspace": workspace,
+                        "directory": workspace,
                         "state": state,
+                        "status": state,
                         "state_label": label,
                         "last_message": last_msg,
+                        "summary": last_msg,
+                        "full_reply": tr_info.get("full_reply") or last_msg,
                         "updated_at": _ts_to_local_iso(ts),
+                        "last_active": _ts_to_local_iso(ts),
                         "updated_ts": round(ts, 1),
                     }
                 )
@@ -374,7 +382,10 @@ def _inspect_codex_rollout(path: Path) -> dict[str, Any]:
         # Extract last assistant/user text for preview
         if top_type == "event_msg":
             if ptype == "agent_message" and not info["last_reply"]:
-                info["last_reply"] = _clean_text(payload.get("message") or payload.get("text"), 110)
+                raw_txt = str(payload.get("message") or payload.get("text") or "").strip()
+                if raw_txt:
+                    info["last_reply"] = _clean_text(raw_txt, 140)
+                    info["full_reply"] = raw_txt[:4000]
             elif ptype == "user_message" and not info["last_user"]:
                 info["last_user"] = _clean_text(payload.get("message") or payload.get("text"), 90)
         elif top_type == "response_item" and ptype == "message":
@@ -389,7 +400,8 @@ def _inspect_codex_rollout(path: Path) -> dict[str, Any]:
             elif isinstance(content, str):
                 extracted = content
             if role == "assistant" and extracted and not info["last_reply"]:
-                info["last_reply"] = _clean_text(extracted, 110)
+                info["last_reply"] = _clean_text(extracted, 140)
+                info["full_reply"] = extracted.strip()[:4000]
             elif role == "user" and extracted and not info["last_user"]:
                 info["last_user"] = _clean_text(extracted, 90)
 
@@ -577,12 +589,19 @@ def collect_codex_sessions(procs: set[str]) -> tuple[dict[str, Any], list[dict[s
                 "id": f"codex:{item['id']}",
                 "agent_id": "codex-vscode",
                 "agent_name": "Codex",
+                "agent": "Codex (VSCode)",
                 "title": title,
+                "display_name": title,
                 "workspace": workspace,
+                "directory": workspace,
                 "state": state,
+                "status": state,
                 "state_label": label,
                 "last_message": last_msg,
+                "summary": last_msg,
+                "full_reply": (rollout_info.get("full_reply") if rollout_info else None) or last_msg,
                 "updated_at": _ts_to_local_iso(ts),
+                "last_active": _ts_to_local_iso(ts),
                 "updated_ts": round(ts, 1),
             }
         )

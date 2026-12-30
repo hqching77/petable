@@ -26,10 +26,44 @@ def collect_local_ai_status() -> dict[str, Any]:
 
 
 def _normalize_sessions(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """If an older reporter pushed only `agents` without `sessions`, synthesize fallback session rows."""
+    """Normalize session items from either new or legacy reporters so UI always has full fields."""
     sessions = payload.get("sessions")
     if isinstance(sessions, list):
-        return sessions
+        normalized: list[dict[str, Any]] = []
+        for s in sessions:
+            if not isinstance(s, dict):
+                continue
+            item = dict(s)
+            agent_id = item.get("agent_id") or (
+                "antigravity-cli" if "agy" in str(item.get("id", "")).lower() or "antigravity" in str(item.get("agent", "")).lower() else "codex-vscode"
+            )
+            item["agent_id"] = agent_id
+            item["agent_name"] = item.get("agent_name") or ("AGY" if agent_id == "antigravity-cli" else "Codex")
+            item["agent"] = item.get("agent") or ("Antigravity CLI" if agent_id == "antigravity-cli" else "Codex (VSCode)")
+            raw_state = item.get("state") or item.get("status") or "done"
+            if raw_state == "idle":
+                raw_state = "done"
+            item["state"] = raw_state
+            item["status"] = raw_state
+            if not item.get("state_label"):
+                item["state_label"] = (
+                    "Replying..." if raw_state == "working" else "Needs input" if raw_state == "waiting" else "Done replying"
+                )
+            workspace = item.get("workspace") or item.get("directory") or ""
+            item["workspace"] = workspace
+            item["directory"] = workspace
+            title = item.get("display_name") or item.get("title") or item.get("session_name") or workspace or str(item.get("id", ""))[:10]
+            item["title"] = title
+            item["display_name"] = item.get("display_name") or title
+            summary = item.get("summary") or item.get("last_message") or item["state_label"]
+            item["last_message"] = item.get("last_message") or summary
+            item["summary"] = summary
+            item["full_reply"] = item.get("full_reply") or item["last_message"]
+            item["updated_at"] = item.get("updated_at") or item.get("last_active") or payload.get("updated_at")
+            item["last_active"] = item.get("last_active") or item["updated_at"]
+            normalized.append(item)
+        return normalized
+
     synthesized: list[dict[str, Any]] = []
     for ag in payload.get("agents") or []:
         st = ag.get("status") or "offline"
@@ -39,17 +73,25 @@ def _normalize_sessions(payload: dict[str, Any]) -> list[dict[str, Any]]:
             state, label = "done", "Done replying"
         else:
             state, label = "offline", "Offline"
+        agent_id = ag.get("id") or "agent"
         synthesized.append(
             {
-                "id": f"legacy:{ag.get('id', 'agent')}",
-                "agent_id": ag.get("id") or "agent",
-                "agent_name": "AGY" if "antigravity" in str(ag.get("id", "")) else "Codex",
+                "id": f"legacy:{agent_id}",
+                "agent_id": agent_id,
+                "agent_name": "AGY" if "antigravity" in str(agent_id) else "Codex",
+                "agent": ag.get("name") or agent_id,
                 "title": ag.get("last_task") or ag.get("name") or "Session",
+                "display_name": ag.get("name") or "Session",
                 "workspace": "",
+                "directory": "",
                 "state": state,
+                "status": state,
                 "state_label": label,
-                "last_message": "Update report_ai_status.py on Main PC for multi-session view",
+                "last_message": ag.get("last_task") or label,
+                "summary": ag.get("last_task") or label,
+                "full_reply": ag.get("last_task") or "No reply yet.",
                 "updated_at": ag.get("last_active") or payload.get("updated_at"),
+                "last_active": ag.get("last_active") or payload.get("updated_at"),
                 "updated_ts": 0,
             }
         )

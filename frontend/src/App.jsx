@@ -8,20 +8,42 @@ import {
   Circle,
   Cpu,
   ExternalLink,
+  EyeOff,
   Folder,
   GraduationCap,
   GripVertical,
   Mail,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   Settings,
   Trash2,
   X,
 } from 'lucide-react';
 import { api } from './api';
+
+const COURSE_PALETTE = [
+  { color: '#818cf8', bg: 'rgba(129, 140, 248, 0.12)' },
+  { color: '#34d399', bg: 'rgba(52, 211, 153, 0.12)' },
+  { color: '#f472b6', bg: 'rgba(244, 114, 182, 0.12)' },
+  { color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.12)' },
+  { color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.12)' },
+  { color: '#a78bfa', bg: 'rgba(167, 139, 250, 0.12)' },
+];
+
+function courseStyle(name) {
+  let hash = 0;
+  for (let i = 0; i < (name || '').length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  const p = COURSE_PALETTE[hash % COURSE_PALETTE.length];
+  return { '--course-color': p.color, '--course-bg': p.bg };
+}
 
 function formatShortTime(isoStr) {
   if (!isoStr) return '';
@@ -236,7 +258,27 @@ export default function App() {
   const [newHw, setNewHw] = useState({ course: '', title: '', deadline: '' });
 
   const [showVoice, setShowVoice] = useState(false);
+  const [selectedSession, setSelectedSession] = useState(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.();
+      } else {
+        await document.exitFullscreen?.();
+      }
+    } catch {
+      // Ignore if browser restricts fullscreen
+    }
+  };
   const [updateInfo, setUpdateInfo] = useState({ branch: '', commit: '', recent_log: [] });
   const [updatingServer, setUpdatingServer] = useState(false);
   const [updateMsg, setUpdateMsg] = useState('');
@@ -601,6 +643,25 @@ export default function App() {
     }
   };
 
+  // Courses skip toggle
+  const toggleSkipCourse = async (c) => {
+    const nextSkipped = !c.skipped;
+    setCourses((prev) => ({
+      ...prev,
+      courses: (prev.courses || []).map((item) =>
+        item.course_key === c.course_key ? { ...item, skipped: nextSkipped } : item
+      ),
+    }));
+    try {
+      if (c.skipped) await api.unskipCourse(c.course_key);
+      else await api.skipCourse(c.course_key);
+    } catch (err) {
+      console.error(err);
+      const res = await api.getTodayCourses();
+      setCourses(res);
+    }
+  };
+
   // Calendar
   const handleAddEvent = async (e) => {
     e.preventDefault();
@@ -771,6 +832,9 @@ export default function App() {
           <button className="btn btn-voice" onClick={() => setShowVoice(true)}>
             <Mic size={15} /> Voice
           </button>
+          <button className="btn" onClick={toggleFullscreen} title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}>
+            {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
           <button className="btn" onClick={loadAll} title="Refresh all">
             <RefreshCw size={15} />
           </button>
@@ -813,7 +877,12 @@ export default function App() {
               </div>
             ) : visibleSessions.length ? (
               visibleSessions.map((s) => (
-                <div className={`list-item session-item state-${s.state}`} key={s.id}>
+                <div
+                  className={`list-item session-item clickable state-${s.state}`}
+                  key={s.id}
+                  onClick={() => setSelectedSession(s)}
+                  title="Tap to view full reply & send voice/text reply"
+                >
                   <div className="item-main">
                     <div className="session-top-row">
                       <span className={`agent-tag ${s.agent_id === 'antigravity-cli' ? 'agy' : 'codex'}`}>
@@ -836,9 +905,9 @@ export default function App() {
                       )}
                       <span className="session-time">{formatShortTime(s.updated_at)}</span>
                     </div>
-                    <div className="item-title session-title">{s.title}</div>
-                    {s.last_message && s.last_message !== s.state_label && (
-                      <div className="session-msg">{s.last_message}</div>
+                    <div className="item-title session-title">{s.display_name || s.title}</div>
+                    {(s.summary || s.last_message) && (s.summary || s.last_message) !== s.state_label && (
+                      <div className="session-msg">{s.summary || s.last_message}</div>
                     )}
                   </div>
                 </div>
@@ -1392,15 +1461,29 @@ export default function App() {
             )}
             {courses.courses?.length ? (
               courses.courses.map((c, idx) => (
-                <div className="list-item" key={idx}>
+                <div
+                  className={`course-item ${c.skipped ? 'skipped' : ''}`}
+                  style={courseStyle(c.course)}
+                  key={c.course_key || idx}
+                >
+                  <div className="course-time">
+                    {c.start_time}
+                    {c.end_time ? ` - ${c.end_time}` : ''}
+                  </div>
                   <div className="item-main">
                     <div className="item-title">{c.course}</div>
                     <div className="item-meta">
-                      <span>{c.start_time}{c.end_time ? ` - ${c.end_time}` : ''}</span>
                       {c.room && <span>@ {c.room}</span>}
                       {c.status && <span className="badge">{c.status}</span>}
                     </div>
                   </div>
+                  <button
+                    className="btn-icon"
+                    onClick={() => toggleSkipCourse(c)}
+                    title={c.skipped ? 'Restore course' : 'Skip / gray out course'}
+                  >
+                    <EyeOff size={15} />
+                  </button>
                 </div>
               ))
             ) : (
@@ -1518,6 +1601,11 @@ export default function App() {
         </div>
       )}
 
+      {/* AI Session Detail & Reply Modal */}
+      {selectedSession && (
+        <SessionModal session={selectedSession} onClose={() => setSelectedSession(null)} />
+      )}
+
       {/* Voice Modal */}
       {showVoice && (
         <VoiceModal
@@ -1593,7 +1681,7 @@ export default function App() {
                 />
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
-                    placeholder="IMAP Host (e.g. mails.tsinghua.edu.cn)"
+                    placeholder="IMAP Host"
                     value={newAccount.imap_host}
                     onChange={(e) => setNewAccount({ ...newAccount, imap_host: e.target.value })}
                     required
@@ -1647,7 +1735,7 @@ export default function App() {
                 {accounts.map((a) => (
                   <div className="list-item" key={a.id}>
                     <div className="item-main">
-                      <div className="item-title">{a.label} ({a.email})</div>
+                      <div className="item-title">{a.label}</div>
                       <div className="item-meta">{a.imap_host}:{a.imap_port}</div>
                     </div>
                     <button
@@ -1766,6 +1854,141 @@ function VoiceModal({ onClose, onCreated }) {
             {submitting ? 'Adding...' : 'Parse & Add'}
           </button>
         </form>
+      </div>
+    </div>
+  );
+}
+
+function SessionModal({ session, onClose }) {
+  const [lang, setLang] = useState('zh-CN');
+  const [listening, setListening] = useState(false);
+  const [replyText, setReplyText] = useState('');
+  const [status, setStatus] = useState('');
+  const [sending, setSending] = useState(false);
+  const [replies, setReplies] = useState([]);
+  const recRef = useRef(null);
+
+  useEffect(() => {
+    api.getAiReplies(session.id).then((r) => setReplies(r.replies || [])).catch(() => {});
+  }, [session.id]);
+
+  const startListening = () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      setStatus('Speech API unavailable (needs HTTPS on LAN). Type your reply below.');
+      return;
+    }
+    const rec = new SR();
+    rec.lang = lang;
+    rec.interimResults = true;
+    rec.onstart = () => {
+      setListening(true);
+      setStatus('Listening...');
+    };
+    rec.onresult = (e) => {
+      const text = Array.from(e.results)
+        .map((r) => r[0].transcript)
+        .join('');
+      setReplyText(text);
+    };
+    rec.onerror = (e) => {
+      setListening(false);
+      setStatus(`Speech error: ${e.error}`);
+    };
+    rec.onend = () => setListening(false);
+    recRef.current = rec;
+    rec.start();
+  };
+
+  const stopListening = () => {
+    recRef.current?.stop();
+    setListening(false);
+  };
+
+  const handleSend = async (e) => {
+    e.preventDefault();
+    if (!replyText.trim()) return;
+    setSending(true);
+    try {
+      await api.sendAiReply({
+        session_id: session.id,
+        agent: session.agent || session.agent_name || 'AI',
+        text: replyText.trim(),
+      });
+      setReplyText('');
+      setStatus('Reply queued!');
+      const r = await api.getAiReplies(session.id);
+      setReplies(r.replies || []);
+    } catch (err) {
+      setStatus(`Failed: ${err.message}`);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <strong>{session.display_name || session.title}</strong>
+            <div className="item-meta">
+              <span className="badge">{session.agent || session.agent_name}</span>
+              {(session.directory || session.workspace) && (
+                <span>Dir: {session.directory || session.workspace}</span>
+              )}
+              {(session.last_active || session.updated_at) && (
+                <span>{formatShortTime(session.last_active || session.updated_at)}</span>
+              )}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <select style={{ width: 'auto' }} value={lang} onChange={(e) => setLang(e.target.value)}>
+              <option value="zh-CN">中文</option>
+              <option value="en-US">English</option>
+            </select>
+            <button className="btn-icon" onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
+        </div>
+
+        <div className="item-meta" style={{ marginBottom: 6 }}>Latest AI Reply:</div>
+        <div className="reply-box">{session.full_reply || session.summary || session.last_message || 'No reply yet.'}</div>
+
+        <form className="inline-form" onSubmit={handleSend}>
+          <button
+            type="button"
+            className="btn"
+            style={listening ? { background: 'var(--red)', color: '#fff' } : undefined}
+            onClick={listening ? stopListening : startListening}
+            title="Voice reply"
+          >
+            {listening ? <MicOff size={16} /> : <Mic size={16} />}
+          </button>
+          <input
+            placeholder="Voice or type a reply..."
+            value={replyText}
+            onChange={(e) => setReplyText(e.target.value)}
+          />
+          <button className="btn btn-primary" type="submit" disabled={sending || !replyText.trim()}>
+            <Send size={15} />
+          </button>
+        </form>
+        {status && <div className="item-meta" style={{ marginBottom: 8 }}>{status}</div>}
+
+        {replies.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 120, overflowY: 'auto' }}>
+            {replies.map((r) => (
+              <div className="list-item" key={r.id} style={{ padding: '7px 10px' }}>
+                <div className="item-main">
+                  <div className="item-title" style={{ fontSize: '0.84rem' }}>{r.text}</div>
+                  <div className="item-meta">{r.created_at} · {r.status}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
