@@ -42,6 +42,10 @@ Once connected to a GitHub remote (`origin`), register the automatic updater on 
 ```powershell
 .\scripts\register_auto_update.ps1 -IntervalMinutes 5
 ```
-Logs are saved to `scripts/auto_update.log`.
+To fetch **immediately right after `git push`** from your Main PC (without touching the spare PC):
+```powershell
+git push origin main; curl.exe -s --noproxy "*" -X POST http://<SPARE-PC-IP>:8000/api/system/update
+```
+You can also tap **Pull & Update Now** inside the Settings modal. Logs are saved to `scripts/auto_update.log`.
 
 > **Tip for Voice on Tablet**: Mobile/tablet browsers require HTTPS for microphone access over LAN. Use Tailscale HTTPS, Cloudflare Tunnel, or a local `mkcert` certificate if you want mic access on your tablet (manual text input in the Voice modal works over HTTP too).

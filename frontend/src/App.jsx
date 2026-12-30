@@ -234,6 +234,9 @@ export default function App() {
 
   const [showVoice, setShowVoice] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState({ branch: '', commit: '', recent_log: [] });
+  const [updatingServer, setUpdatingServer] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState('');
   const [accounts, setAccounts] = useState([]);
   const [newAccount, setNewAccount] = useState({
     label: '',
@@ -608,8 +611,35 @@ export default function App() {
   // Settings modal
   const openSettings = async () => {
     setShowSettings(true);
-    const res = await api.getEmailAccounts();
-    setAccounts(res.accounts || []);
+    setUpdateMsg('');
+    const [accRes, updRes] = await Promise.allSettled([
+      api.getEmailAccounts(),
+      api.getUpdateStatus(),
+    ]);
+    if (accRes.status === 'fulfilled') setAccounts(accRes.value.accounts || []);
+    if (updRes.status === 'fulfilled') setUpdateInfo(updRes.value);
+  };
+
+  const handleTriggerUpdate = async () => {
+    setUpdatingServer(true);
+    setUpdateMsg('Fetching from GitHub...');
+    try {
+      await api.triggerUpdate();
+      setUpdateMsg('Update triggered! Checking GitHub and restarting if new commits exist...');
+      setTimeout(async () => {
+        try {
+          const st = await api.getUpdateStatus();
+          setUpdateInfo(st);
+        } catch {
+          // Server may be mid-restart
+        } finally {
+          setUpdatingServer(false);
+        }
+      }, 3500);
+    } catch (err) {
+      setUpdateMsg(`Failed: ${err.message}`);
+      setUpdatingServer(false);
+    }
   };
 
   const handleAddAccount = async (e) => {
@@ -1469,6 +1499,27 @@ export default function App() {
                 Run this one-liner on your <strong>Main PC</strong> (PowerShell) to stream all live Antigravity CLI &amp; Codex sessions + reply status:
               </div>
               <pre className="code-box">{reporterCmd}</pre>
+            </div>
+
+            <div className="settings-section">
+              <div className="settings-title">
+                <span>GitHub Sync &amp; Immediate Update</span>
+                <span className="badge">
+                  {updateInfo.branch || 'main'} @ {updateInfo.commit || '—'}
+                </span>
+              </div>
+              <div className="item-meta" style={{ marginBottom: 8 }}>
+                Trigger an immediate pull &amp; restart right after <code>git push</code> from your Main PC:
+              </div>
+              <pre className="code-box" style={{ marginBottom: 8 }}>
+                {`git push origin main; curl.exe -s --noproxy "*" -X POST ${serverOrigin}/api/system/update`}
+              </pre>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <button className="btn btn-primary" onClick={handleTriggerUpdate} disabled={updatingServer}>
+                  <RefreshCw size={14} /> {updatingServer ? 'Updating...' : 'Pull & Update Now'}
+                </button>
+                {updateMsg && <span className="item-meta">{updateMsg}</span>}
+              </div>
             </div>
 
             <div className="settings-section">

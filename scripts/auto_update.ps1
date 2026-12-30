@@ -3,6 +3,10 @@
     Fetches from GitHub (origin). If new commits exist, pulls, rebuilds frontend/deps as needed,
     and restarts petable automatically.
 #>
+param(
+    [switch]$LogUpToDate
+)
+
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $LogFile = Join-Path $PSScriptRoot "auto_update.log"
@@ -43,6 +47,9 @@ if (-not $remoteHash) {
 }
 
 if ($localHash -eq $remoteHash) {
+    if ($LogUpToDate) {
+        Log "Already up to date on origin/${branch} ($($localHash.Substring(0,7)))."
+    }
     exit 0
 }
 

@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -439,6 +441,96 @@ async def voice_parse(body: VoiceParseRequest):
                 )
             )
     return {"parsed": parsed, "created": created}
+
+
+# --- System Update (GitHub pull + rebuild + restart) ---
+@app.get("/api/system/update/status")
+def system_update_status():
+    root = Path(__file__).resolve().parent.parent
+    commit = ""
+    branch = ""
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=root, text=True, timeout=5
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, text=True, timeout=5
+        ).strip()
+    except Exception:
+        pass
+    log_path = root / "scripts" / "auto_update.log"
+    recent_log: list[str] = []
+    if log_path.is_file():
+        try:
+            recent_log = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
+        except OSError:
+            pass
+    return {"ok": True, "branch": branch, "commit": commit, "recent_log": recent_log}
+
+
+@app.post("/api/system/update")
+def trigger_system_update(
+    token: str | None = None,
+    x_update_token: str | None = Header(default=None),
+):
+    required = os.getenv("UPDATE_TOKEN", "").strip()
+    if required and (token != required and x_update_token != required):
+        raise HTTPException(status_code=403, detail="Invalid update token")
+
+    root = Path(__file__).resolve().parent.parent
+    script = root / "scripts" / "auto_update.ps1"
+    if not script.is_file():
+        raise HTTPException(status_code=404, detail="auto_update.ps1 not found")
+
+    # Log manual trigger immediately so /api/system/update/status confirms it ran
+    try:
+        from datetime import datetime
+        log_path = root / "scripts" / "auto_update.log"
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Manual update triggered via API.\n")
+    except OSError:
+        pass
+
+    # Prefer Windows Scheduled Task so updater runs completely outside uvicorn's process tree
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["schtasks", "/run", "/tn", "petable-auto-update"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                return {"ok": True, "started": True, "via": "scheduled_task", "message": "Fetch & update triggered"}
+        except Exception:
+            pass
+
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script),
+        "-LogUpToDate",
+    ]
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    subprocess.Popen(
+        cmd,
+        cwd=root,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return {"ok": True, "started": True, "via": "subprocess", "message": "Fetch & update triggered"}
 
 
 # --- Serve built frontend PWA if present ---

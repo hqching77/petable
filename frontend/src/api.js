@@ -86,4 +86,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ transcript, auto_create: autoCreate }),
     }),
+
+  // System Update
+  getUpdateStatus: () => request('/api/system/update/status'),
+  triggerUpdate: () => request('/api/system/update', { method: 'POST' }),
 };
