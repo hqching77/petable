@@ -83,6 +83,9 @@ def init_db() -> None:
                 is_important INTEGER NOT NULL DEFAULT 0,
                 summary TEXT,
                 category TEXT,
+                folder TEXT NOT NULL DEFAULT 'INBOX',
+                recommended_folder TEXT,
+                is_read INTEGER NOT NULL DEFAULT 0,
                 fetched_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
             );
 
@@ -101,6 +104,16 @@ def init_db() -> None:
             );
             """
         )
+        # Safe migrations for existing databases
+        for col_sql in (
+            "ALTER TABLE email_cache ADD COLUMN folder TEXT NOT NULL DEFAULT 'INBOX'",
+            "ALTER TABLE email_cache ADD COLUMN recommended_folder TEXT",
+            "ALTER TABLE email_cache ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                conn.execute(col_sql)
+            except sqlite3.OperationalError:
+                pass
 
         # Migrate existing todos table columns
         todo_cols = {row["name"] for row in conn.execute("PRAGMA table_info(todos)").fetchall()}

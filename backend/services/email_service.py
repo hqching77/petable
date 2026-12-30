@@ -151,8 +151,8 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO email_cache
-                    (uid_key, account_email, sender, subject, date, snippet, is_important, summary, category)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (uid_key, account_email, sender, subject, date, snippet, is_important, summary, category, folder, recommended_folder, is_read)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'INBOX', ?, 0)
                     """,
                     (
                         item["uid_key"],
@@ -164,12 +164,90 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                         1 if verdict["is_important"] else 0,
                         verdict["summary"],
                         verdict["category"],
+                        verdict.get("recommended_folder") or "Archive",
                     ),
                 )
             existing_keys.add(item["uid_key"])
             new_count += 1
 
     return {"synced_new": new_count, "accounts_checked": len(accounts), "errors": errors}
+
+
+def _mark_read_imap(account: dict[str, Any], folder: str, uid: str) -> tuple[bool, str]:
+    try:
+        mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
+        mail.login(account["username"], account["password"])
+        mail.select(folder or "INBOX", readonly=False)
+        status, _ = mail.uid("store", uid, "+FLAGS", "(\\Seen)")
+        mail.logout()
+        if status == "OK":
+            return True, "Marked as read on mail server"
+        return False, f"IMAP store returned {status}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _move_folder_imap(account: dict[str, Any], src_folder: str, uid: str, target_folder: str) -> tuple[bool, str]:
+    try:
+        mail = imaplib.IMAP4_SSL(account["imap_host"], int(account["imap_port"]), timeout=15)
+        mail.login(account["username"], account["password"])
+        # Ensure target folder exists (ignore if already exists)
+        try:
+            mail.create(target_folder)
+        except Exception:
+            pass
+        mail.select(src_folder or "INBOX", readonly=False)
+        status, _ = mail.uid("copy", uid, target_folder)
+        if status != "OK":
+            mail.logout()
+            return False, f"IMAP copy to '{target_folder}' failed ({status})"
+        mail.uid("store", uid, "+FLAGS", "(\\Deleted)")
+        mail.expunge()
+        mail.logout()
+        return True, f"Moved to {target_folder}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+async def mark_email_read(uid_key: str) -> dict[str, Any]:
+    with get_db() as conn:
+        em = conn.execute("SELECT * FROM email_cache WHERE uid_key = ?", (uid_key,)).fetchone()
+        if not em:
+            return {"ok": False, "message": "Email not found"}
+        acc = conn.execute("SELECT * FROM email_accounts WHERE email = ?", (em["account_email"],)).fetchone()
+        if not acc:
+            return {"ok": False, "message": "Email account not found"}
+        folder = em["folder"] or "INBOX"
+        acc_dict = dict(acc)
+
+    uid = uid_key.split("::", 1)[-1]
+    ok, msg = await asyncio.to_thread(_mark_read_imap, acc_dict, folder, uid)
+    if ok:
+        with get_db() as conn:
+            conn.execute("UPDATE email_cache SET is_read = 1 WHERE uid_key = ?", (uid_key,))
+    return {"ok": ok, "message": msg}
+
+
+async def move_email_to_folder(uid_key: str, target_folder: str) -> dict[str, Any]:
+    target = target_folder.strip()
+    if not target:
+        return {"ok": False, "message": "Target folder is required"}
+    with get_db() as conn:
+        em = conn.execute("SELECT * FROM email_cache WHERE uid_key = ?", (uid_key,)).fetchone()
+        if not em:
+            return {"ok": False, "message": "Email not found"}
+        acc = conn.execute("SELECT * FROM email_accounts WHERE email = ?", (em["account_email"],)).fetchone()
+        if not acc:
+            return {"ok": False, "message": "Email account not found"}
+        src_folder = em["folder"] or "INBOX"
+        acc_dict = dict(acc)
+
+    uid = uid_key.split("::", 1)[-1]
+    ok, msg = await asyncio.to_thread(_move_folder_imap, acc_dict, src_folder, uid, target)
+    if ok:
+        with get_db() as conn:
+            conn.execute("UPDATE email_cache SET folder = ?, is_read = 1 WHERE uid_key = ?", (target, uid_key))
+    return {"ok": ok, "message": msg, "folder": target}
 
 
 def get_cached_emails(important_only: bool = True, limit: int = 40) -> list[dict[str, Any]]:

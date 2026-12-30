@@ -63,6 +63,13 @@ export const api = {
   getEmails: (importantOnly = true) =>
     request(`/api/emails?important_only=${importantOnly ? 'true' : 'false'}`),
   syncEmails: () => request('/api/emails/sync', { method: 'POST' }),
+  markEmailRead: (uidKey) =>
+    request(`/api/emails/read/${encodeURIComponent(uidKey)}`, { method: 'POST' }),
+  moveEmailFolder: (uidKey, target_folder) =>
+    request(`/api/emails/move/${encodeURIComponent(uidKey)}`, {
+      method: 'POST',
+      body: JSON.stringify({ target_folder }),
+    }),
   getEmailAccounts: () => request('/api/email/accounts'),
   addEmailAccount: (data) =>
     request('/api/email/accounts', { method: 'POST', body: JSON.stringify(data) }),

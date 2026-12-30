@@ -236,8 +236,48 @@ export default function App() {
   const [importantOnly, setImportantOnly] = useState(true);
   const [syncingEmails, setSyncingEmails] = useState(false);
   const [emailSyncErrors, setEmailSyncErrors] = useState([]);
+  const [emailActionBusy, setEmailActionBusy] = useState(null);
   const [accountTestMsg, setAccountTestMsg] = useState(null);
   const [testingAccount, setTestingAccount] = useState(false);
+
+  const handleMarkEmailRead = async (em) => {
+    setEmailActionBusy(em.uid_key);
+    try {
+      const res = await api.markEmailRead(em.uid_key);
+      if (!res.ok) {
+        setEmailSyncErrors([res.message || 'Failed to mark read']);
+      } else {
+        setEmails((prev) =>
+          prev.map((item) => (item.uid_key === em.uid_key ? { ...item, is_read: 1 } : item))
+        );
+      }
+    } catch (err) {
+      setEmailSyncErrors([err.message]);
+    } finally {
+      setEmailActionBusy(null);
+    }
+  };
+
+  const handleMoveEmail = async (em, targetFolder) => {
+    if (!targetFolder) return;
+    setEmailActionBusy(em.uid_key);
+    try {
+      const res = await api.moveEmailFolder(em.uid_key, targetFolder);
+      if (!res.ok) {
+        setEmailSyncErrors([res.message || 'Failed to move email']);
+      } else {
+        setEmails((prev) =>
+          prev.map((item) =>
+            item.uid_key === em.uid_key ? { ...item, folder: targetFolder, is_read: 1 } : item
+          )
+        );
+      }
+    } catch (err) {
+      setEmailSyncErrors([err.message]);
+    } finally {
+      setEmailActionBusy(null);
+    }
+  };
 
   // Todos state
   const [todos, setTodos] = useState([]);
@@ -1261,14 +1301,53 @@ export default function App() {
             )}
             {emails.length ? (
               emails.map((em) => (
-                <div className="list-item" key={em.uid_key}>
+                <div className={`list-item ${em.is_read ? 'done' : ''}`} key={em.uid_key}>
                   <div className="item-main">
-                    <div className="item-title">{em.subject}</div>
+                    <div className="item-title" style={{ textDecoration: 'none' }}>{em.subject}</div>
                     <div className="item-meta">
-                      <span className="badge">{em.category || 'mail'}</span>
+                      <span className="badge">{em.folder || 'INBOX'}</span>
+                      <span className="badge warn">{em.category || 'mail'}</span>
                       <span>{em.sender}</span>
                     </div>
                     {em.summary && <div className="item-meta">{em.summary}</div>}
+                    <div className="item-meta" style={{ marginTop: 6, alignItems: 'center' }}>
+                      {!em.is_read && (
+                        <button
+                          className="btn"
+                          style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                          disabled={emailActionBusy === em.uid_key}
+                          onClick={() => handleMarkEmailRead(em)}
+                        >
+                          Mark Read
+                        </button>
+                      )}
+                      {em.recommended_folder && em.recommended_folder !== (em.folder || 'INBOX') && (
+                        <button
+                          className="btn btn-primary"
+                          style={{ padding: '4px 9px', fontSize: '0.75rem' }}
+                          disabled={emailActionBusy === em.uid_key}
+                          onClick={() => handleMoveEmail(em, em.recommended_folder)}
+                        >
+                          Move → {em.recommended_folder}
+                        </button>
+                      )}
+                      <select
+                        style={{ width: 'auto', padding: '3px 7px', fontSize: '0.75rem' }}
+                        value=""
+                        disabled={emailActionBusy === em.uid_key}
+                        onChange={(e) => {
+                          if (e.target.value) handleMoveEmail(em, e.target.value);
+                        }}
+                      >
+                        <option value="">Move to...</option>
+                        <option value="Academic">Academic</option>
+                        <option value="Personal">Personal</option>
+                        <option value="Finance">Finance</option>
+                        <option value="Security">Security</option>
+                        <option value="Archive">Archive</option>
+                        <option value="Newsletters">Newsletters</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
               ))

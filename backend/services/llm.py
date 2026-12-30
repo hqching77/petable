@@ -77,6 +77,7 @@ Return strict JSON:
 {{
   "is_important": true or false,
   "category": "academic" | "personal" | "security" | "finance" | "ad" | "newsletter" | "other",
+  "recommended_folder": "Academic" | "Personal" | "Security" | "Finance" | "Archive" | "Newsletters",
   "summary": "concise 1-sentence summary in the same language as the email (max 100 chars)"
 }}"""
     result = await _call_llm(prompt)
@@ -84,15 +85,27 @@ Return strict JSON:
         return {
             "is_important": bool(result.get("is_important", False)),
             "category": str(result.get("category", "other")),
+            "recommended_folder": str(result.get("recommended_folder") or "Archive")[:40],
             "summary": str(result.get("summary", subject))[:140],
         }
 
     # Rule-based fallback when no LLM API key is configured
     combined = f"{sender} {subject} {snippet}".lower()
     is_ad = any(kw in combined for kw in AD_KEYWORDS)
+    if is_ad:
+        rec_folder = "Newsletters"
+    elif any(k in combined for k in ("tsinghua", "course", "homework", "exam", "professor", "课程", "作业", "考试")):
+        rec_folder = "Academic"
+    elif any(k in combined for k in ("invoice", "receipt", "payment", "bill", "账单", "发票")):
+        rec_folder = "Finance"
+    elif any(k in combined for k in ("verify", "code", "login", "security", "验证码", "安全")):
+        rec_folder = "Security"
+    else:
+        rec_folder = "Archive"
     return {
         "is_important": not is_ad,
         "category": "ad" if is_ad else "other",
+        "recommended_folder": rec_folder,
         "summary": subject[:120] if subject else snippet[:120],
     }
 

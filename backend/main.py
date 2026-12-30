@@ -15,7 +15,13 @@ load_dotenv(Path(__file__).parent / ".env")
 
 from db import get_db, init_db  # noqa: E402
 from services.ai_status_service import get_ai_status, update_remote_ai_status  # noqa: E402
-from services.email_service import get_cached_emails, sync_emails, test_imap_connection  # noqa: E402
+from services.email_service import (  # noqa: E402
+    get_cached_emails,
+    mark_email_read,
+    move_email_to_folder,
+    sync_emails,
+    test_imap_connection,
+)
 from services.llm import parse_voice_command  # noqa: E402
 from services.xuetang_service import get_notice_detail, get_today_courses, get_xuetang_overview  # noqa: E402
 
@@ -114,6 +120,10 @@ class AiReplyRequest(BaseModel):
     session_id: str
     agent: str
     text: str
+
+
+class EmailMoveRequest(BaseModel):
+    target_folder: str
 
 
 # --- Health ---
@@ -430,6 +440,16 @@ def list_emails(important_only: bool = True):
 @app.post("/api/emails/sync")
 async def trigger_email_sync():
     return await sync_emails()
+
+
+@app.post("/api/emails/read/{uid_key:path}")
+async def mark_email_as_read(uid_key: str):
+    return await mark_email_read(uid_key)
+
+
+@app.post("/api/emails/move/{uid_key:path}")
+async def move_email_folder(uid_key: str, body: EmailMoveRequest):
+    return await move_email_to_folder(uid_key, body.target_folder)
 
 
 # --- AI Status ---
