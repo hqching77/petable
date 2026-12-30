@@ -73,17 +73,31 @@ function renderMarkdown(text) {
     });
 }
 
-function formatCourseDayDate(dateStr) {
-  let d = new Date();
-  if (dateStr) {
-    const clean = String(dateStr).replace(/[^0-9]/g, '');
-    if (clean.length === 8) {
-      d = new Date(Number(clean.slice(0, 4)), Number(clean.slice(4, 6)) - 1, Number(clean.slice(6, 8)));
-    } else {
-      const parsed = new Date(dateStr);
-      if (!Number.isNaN(parsed.getTime())) d = parsed;
-    }
+function parseCourseDate(dateStr) {
+  if (!dateStr) return new Date();
+  const clean = String(dateStr).replace(/[^0-9]/g, '');
+  if (clean.length === 8) {
+    return new Date(Number(clean.slice(0, 4)), Number(clean.slice(4, 6)) - 1, Number(clean.slice(6, 8)));
   }
+  const parsed = new Date(dateStr);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
+function courseDayOffset(dateStr) {
+  const target = parseCourseDate(dateStr);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const tDay = new Date(target.getFullYear(), target.getMonth(), target.getDate());
+  return Math.round((tDay - today) / 86400000);
+}
+
+function isExamCourse(c) {
+  const s = `${c.status || ''} ${c.course || ''}`;
+  return /考试|exam|期末|期中/i.test(s);
+}
+
+function formatCourseDayDate(dateStr) {
+  const d = parseCourseDate(dateStr);
   const day = d.toLocaleDateString('en-US', { weekday: 'short' });
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const dt = String(d.getDate()).padStart(2, '0');
@@ -91,24 +105,7 @@ function formatCourseDayDate(dateStr) {
 }
 
 function courseStyle(dateStr) {
-  let offset = 0;
-  if (dateStr) {
-    const clean = String(dateStr).replace(/[^0-9]/g, '');
-    let target = null;
-    if (clean.length === 8) {
-      target = new Date(Number(clean.slice(0, 4)), Number(clean.slice(4, 6)) - 1, Number(clean.slice(6, 8)));
-    } else {
-      const parsed = new Date(dateStr);
-      if (!Number.isNaN(parsed.getTime())) {
-        target = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
-      }
-    }
-    if (target) {
-      const now = new Date();
-      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      offset = Math.max(0, Math.round((target - today) / 86400000));
-    }
-  }
+  const offset = Math.max(0, courseDayOffset(dateStr));
   const p = COURSE_PALETTE[offset % COURSE_PALETTE.length];
   return { '--course-color': p.color, '--course-bg': p.bg };
 }
@@ -287,7 +284,7 @@ export default function App() {
   const [aiTab, setAiTab] = useState('all');
 
   const [courses, setCourses] = useState({ ok: true, courses: [], error: null });
-  const [showSkippedCourses, setShowSkippedCourses] = useState(false);
+  const [expandedSkippedDays, setExpandedSkippedDays] = useState({});
   const [xuetang, setXuetang] = useState({ ok: true, homeworks: [], notifications: [], error: null });
   const [xtTab, setXtTab] = useState('hw'); // 'hw' | 'notice' | 'archive'
   const [selectedNotice, setSelectedNotice] = useState(null);
@@ -1637,83 +1634,128 @@ export default function App() {
               </div>
             )}
             {courses.courses?.length ? (
-              <>
-                {courses.courses.filter((c) => !c.skipped).map((c, idx) => (
-                  <div
-                    className="course-item"
-                    style={courseStyle(c.date)}
-                    key={c.course_key || idx}
-                  >
-                    <div className="course-time">
-                      <div style={{ fontSize: '0.72rem', opacity: 0.85 }}>{formatCourseDayDate(c.date)}</div>
-                      <div>
-                        {c.start_time}
-                        {c.end_time ? ` - ${c.end_time}` : ''}
-                      </div>
-                    </div>
-                    <div className="item-main">
-                      <div className="item-title">{c.course}</div>
-                      <div className="item-meta">
-                        {c.room && <span>@ {c.room}</span>}
-                        {c.status && <span className="badge">{c.status}</span>}
-                      </div>
-                    </div>
-                    <button
-                      className="btn-icon"
-                      onClick={() => toggleSkipCourse(c)}
-                      title="Skip / collapse course"
+              (() => {
+                // Filter: keep all exams, but only keep normal classes (上课) within 7 days
+                const visible = courses.courses.filter((c) => isExamCourse(c) || courseDayOffset(c.date) <= 6);
+                const groups = [];
+                const map = new Map();
+                for (const c of visible) {
+                  const dk = c.date || 'today';
+                  if (!map.has(dk)) {
+                    const g = { date: dk, going: [], skipped: [] };
+                    map.set(dk, g);
+                    groups.push(g);
+                  }
+                  if (c.skipped) map.get(dk).skipped.push(c);
+                  else map.get(dk).going.push(c);
+                }
+                if (!groups.length) {
+                  return <div className="empty">No courses scheduled.</div>;
+                }
+                return groups.map((g) => {
+                  const dayStyle = courseStyle(g.date);
+                  const isOpen = Boolean(expandedSkippedDays[g.date]);
+                  return (
+                    <div
+                      key={g.date}
+                      style={{
+                        ...dayStyle,
+                        borderLeft: '3px solid var(--course-color)',
+                        background: 'var(--course-bg)',
+                        borderRadius: 14,
+                        padding: '8px 10px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
                     >
-                      <EyeOff size={15} />
-                    </button>
-                  </div>
-                ))}
-
-                {courses.courses.some((c) => c.skipped) && (
-                  <div style={{ marginTop: 6 }}>
-                    <button
-                      className="btn"
-                      style={{ width: '100%', justifyContent: 'space-between', padding: '7px 12px', fontSize: '0.8rem', opacity: 0.8 }}
-                      onClick={() => setShowSkippedCourses((v) => !v)}
-                    >
-                      <span>Not going ({courses.courses.filter((c) => c.skipped).length})</span>
-                      <span>{showSkippedCourses ? '▾' : '▸'}</span>
-                    </button>
-                    {showSkippedCourses && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
-                        {courses.courses.filter((c) => c.skipped).map((c, idx) => (
-                          <div
-                            className="course-item skipped"
-                            style={courseStyle(c.date)}
-                            key={c.course_key || `skip-${idx}`}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
+                        <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--course-color)' }}>
+                          {formatCourseDayDate(g.date)}
+                        </span>
+                        {g.skipped.length > 0 && (
+                          <button
+                            className="btn-icon"
+                            style={{ width: 'auto', height: 22, padding: '0 6px', fontSize: '0.74rem', gap: 3 }}
+                            onClick={() =>
+                              setExpandedSkippedDays((prev) => ({ ...prev, [g.date]: !prev[g.date] }))
+                            }
+                            title="Show/hide skipped classes"
                           >
-                            <div className="course-time">
-                              <div style={{ fontSize: '0.72rem', opacity: 0.85 }}>{formatCourseDayDate(c.date)}</div>
-                              <div>
-                                {c.start_time}
-                                {c.end_time ? ` - ${c.end_time}` : ''}
-                              </div>
+                            <span>{isOpen ? '▴' : '▾'}</span>
+                            <span>{g.skipped.length}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {g.going.map((c, idx) => {
+                        const exam = isExamCourse(c);
+                        return (
+                          <div
+                            className="course-item"
+                            style={{
+                              borderLeftColor: exam ? '#ef4444' : 'var(--course-color)',
+                              background: exam ? 'rgba(239, 68, 68, 0.14)' : 'rgba(15, 23, 42, 0.45)',
+                              padding: '8px 10px',
+                            }}
+                            key={c.course_key || idx}
+                          >
+                            <div className="course-time" style={exam ? { color: '#fca5a5' } : undefined}>
+                              {c.start_time}
+                              {c.end_time ? ` - ${c.end_time}` : ''}
                             </div>
                             <div className="item-main">
                               <div className="item-title">{c.course}</div>
                               <div className="item-meta">
                                 {c.room && <span>@ {c.room}</span>}
-                                <span className="badge">Not going</span>
+                                {exam ? (
+                                  <span className="badge" style={{ background: 'rgba(239,68,68,0.25)', color: '#fca5a5' }}>
+                                    {c.status || '考试'}
+                                  </span>
+                                ) : (
+                                  c.status && <span className="badge">{c.status}</span>
+                                )}
                               </div>
                             </div>
                             <button
                               className="btn-icon"
                               onClick={() => toggleSkipCourse(c)}
-                              title="Turn eye back on (going)"
+                              title="Hide class"
+                            >
+                              <EyeOff size={15} />
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      {isOpen &&
+                        g.skipped.map((c, idx) => (
+                          <div
+                            className="course-item skipped"
+                            style={{ padding: '7px 10px' }}
+                            key={c.course_key || `skip-${idx}`}
+                          >
+                            <div className="course-time">
+                              {c.start_time}
+                              {c.end_time ? ` - ${c.end_time}` : ''}
+                            </div>
+                            <div className="item-main">
+                              <div className="item-title">{c.course}</div>
+                              <div className="item-meta">{c.room && <span>@ {c.room}</span>}</div>
+                            </div>
+                            <button
+                              className="btn-icon"
+                              onClick={() => toggleSkipCourse(c)}
+                              title="Restore class"
                             >
                               <Eye size={15} />
                             </button>
                           </div>
                         ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </>
+                    </div>
+                  );
+                });
+              })()
             ) : (
               <div className="empty">No courses scheduled for today.</div>
             )}
