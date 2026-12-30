@@ -877,40 +877,88 @@ input:focus, select:focus {
   margin-bottom: 12px;
 }
 
-/* Colorful Course Cards with Skip/Gray Toggle */
+/* One continuous folder per day. The tab and list share a single seam. */
+.course-folder {
+  --folder-fill: color-mix(in srgb, var(--course-color) 8%, transparent);
+  --folder-line: color-mix(in srgb, var(--course-color) 44%, transparent);
+  flex: none;
+}
+
+.course-folder + .course-folder {
+  margin-top: 8px;
+}
+
+.course-label,
+.course-list {
+  background: var(--folder-fill);
+  border: 1px solid var(--folder-line);
+}
+
+.course-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 28px;
+  padding: 0 14px;
+  border-bottom: 0;
+  border-radius: 9px 9px 0 0;
+  color: var(--course-color);
+  font-size: 0.79rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.course-label .btn-icon {
+  width: auto;
+  padding: 0 6px;
+  margin-right: -8px;
+  color: inherit;
+  font-size: 0.75rem;
+}
+
+.course-list {
+  border-radius: 0 12px 12px 12px;
+  padding: 0 12px;
+}
+
 .course-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  border-left: 4px solid var(--course-color, #6366f1);
-  background: var(--course-bg, rgba(99, 102, 241, 0.1));
-  transition: opacity 0.15s ease, filter 0.15s ease;
-  flex-shrink: 0;
+  gap: 12px;
+  padding: 10px 0;
 }
 
-.course-item.skipped {
-  border-left-color: #475569;
-  background: rgba(148, 163, 184, 0.08);
-  opacity: 0.55;
-  filter: grayscale(1);
+.course-item + .course-item {
+  border-top: 1px solid color-mix(in srgb, var(--course-color) 17%, transparent);
+}
+
+.course-time {
+  min-width: 5ch;
+  flex: none;
+  color: var(--course-color);
+  font-size: 0.84rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.course-time span {
+  display: block;
+  margin-top: 3px;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.course-item .badge:not(.warn) {
+  background: transparent;
+  padding: 0;
+  color: var(--course-color);
 }
 
 .course-item.skipped .item-title {
   text-decoration: line-through;
   color: var(--muted);
-}
-
-.course-time {
-  font-size: 0.78rem;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--course-color, #a5b4fc);
-  min-width: 72px;
-  flex-shrink: 0;
 }
 
 .course-item.skipped .course-time {

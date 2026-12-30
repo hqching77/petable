@@ -3,6 +3,8 @@ import email
 from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import imaplib
+import json
+import os
 import re
 from typing import Any
 
@@ -129,9 +131,12 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
                         folders.append(fname)
             _FOLDERS_CACHE[account["email"]] = folders
 
-        mail.select("INBOX", readonly=True)
+        if mail.select("INBOX", readonly=True)[0] != "OK":
+            raise RuntimeError("Cannot open INBOX")
         status, data = mail.uid("search", None, "ALL")
-        if status != "OK" or not data or not data[0]:
+        if status != "OK" or not data or not isinstance(data[0], bytes):
+            raise RuntimeError("Cannot list INBOX messages")
+        if not data[0]:
             mail.logout()
             return [], inbox_uid_keys, seen_map, folders, None
 
@@ -143,7 +148,7 @@ def _fetch_account_raw(account: dict[str, Any], limit: int = 15) -> tuple[list[d
         for uid_bytes in reversed(uids):
             uid = uid_bytes.decode("ascii", errors="ignore")
             uid_key = f"{account['email']}::{uid}"
-            status_f, msg_data = mail.uid("fetch", uid_bytes, "(FLAGS RFC822)")
+            status_f, msg_data = mail.uid("fetch", uid_bytes, "(FLAGS BODY.PEEK[])")
             if status_f != "OK" or not msg_data or not msg_data[0]:
                 continue
             meta_bytes = msg_data[0][0] if isinstance(msg_data[0], tuple) else b""
@@ -200,11 +205,9 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                 "SELECT * FROM email_accounts WHERE enabled = 1 ORDER BY id ASC"
             ).fetchall()
         ]
-        existing_keys = {
-            r["uid_key"]
-            for r in conn.execute("SELECT uid_key FROM email_cache").fetchall()
-        }
 
+    failed: set[str] = set()
+    providers = [name for name in ("GEMINI", "OPENAI") if os.getenv(name + "_API_KEY", "").strip()]
     errors: list[str] = []
     new_count = 0
 
@@ -225,67 +228,50 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
             for row in cached_inbox:
                 if row["uid_key"] not in inbox_uid_keys:
                     conn.execute("DELETE FROM email_cache WHERE uid_key = ?", (row["uid_key"],))
-                    existing_keys.discard(row["uid_key"])
-            # Clear any stale recommended_folder that does not exist in the user's real IMAP folders
+            cached = {
+                row["uid_key"]: row
+                for row in conn.execute(
+                    "SELECT uid_key, classifier, classification_context FROM email_cache WHERE account_email = ?",
+                    (acc["email"],),
+                )
+            }
             if folders:
                 placeholders = ",".join("?" for _ in folders)
                 conn.execute(
-                    f"UPDATE email_cache SET recommended_folder = NULL WHERE account_email = ? AND recommended_folder IS NOT NULL AND recommended_folder NOT IN ({placeholders})",
+                    f"UPDATE email_cache SET recommended_folder = NULL WHERE account_email = ? "
+                    f"AND recommended_folder NOT IN ({placeholders})",
                     (acc["email"], *folders),
                 )
 
+        context = json.dumps([sorted(folders), providers])
         for item in raw_items:
-            if item["uid_key"] in existing_keys:
-                continue
-            verdict = await classify_email(item["sender"], item["subject"], item["snippet"], folders)
+            previous = cached.get(item["uid_key"])
+            if previous and previous["classification_context"] == context:
+                if previous["classifier"] != "Rules" or len(failed) >= len(providers):
+                    continue
+            verdict = await classify_email(
+                item["sender"], item["subject"], item["snippet"] or "", folders, failed
+            )
             with get_db() as conn:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO email_cache
-                    (uid_key, account_email, sender, subject, date, snippet, is_important, summary, category, folder, recommended_folder, is_read)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'INBOX', ?, ?)
+                    INSERT INTO email_cache
+                    (uid_key, account_email, sender, subject, date, snippet, is_important, summary,
+                     category, recommended_folder, is_read, classifier, classification_context)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uid_key) DO UPDATE SET
+                        is_important = excluded.is_important, summary = excluded.summary,
+                        category = excluded.category, recommended_folder = excluded.recommended_folder,
+                        classifier = excluded.classifier, classification_context = excluded.classification_context
+                    WHERE email_cache.folder = 'INBOX'
                     """,
-                    (
-                        item["uid_key"],
-                        item["account_email"],
-                        item["sender"],
-                        item["subject"],
-                        item["date"],
-                        item["snippet"],
-                        1 if verdict["is_important"] else 0,
-                        verdict["summary"],
-                        verdict["category"],
-                        verdict.get("recommended_folder"),
-                        item.get("is_read", 0),
-                    ),
+                    (item["uid_key"], item["account_email"], item["sender"], item["subject"],
+                     item["date"], item["snippet"], int(verdict["is_important"]), verdict["summary"],
+                     verdict["category"], verdict["recommended_folder"], item.get("is_read", 0),
+                     verdict["classifier"], context),
                 )
-            existing_keys.add(item["uid_key"])
-            new_count += 1
-
-        # Backfill AI folder recommendations for existing INBOX emails missing one
-        if folders:
-            with get_db() as conn:
-                missing = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT uid_key, sender, subject, snippet FROM email_cache WHERE account_email = ? AND folder = 'INBOX' AND (recommended_folder IS NULL OR recommended_folder = '') LIMIT 15",
-                        (acc["email"],),
-                    ).fetchall()
-                ]
-            for m in missing:
-                verdict = await classify_email(m["sender"], m["subject"], m["snippet"] or "", folders)
-                if verdict.get("recommended_folder"):
-                    with get_db() as conn:
-                        conn.execute(
-                            "UPDATE email_cache SET recommended_folder = ?, is_important = ?, summary = ?, category = ? WHERE uid_key = ?",
-                            (
-                                verdict["recommended_folder"],
-                                1 if verdict["is_important"] else 0,
-                                verdict["summary"],
-                                verdict["category"],
-                                m["uid_key"],
-                            ),
-                        )
+            if previous is None:
+                new_count += 1
 
     return {"synced_new": new_count, "accounts_checked": len(accounts), "errors": errors}
 
@@ -358,11 +344,14 @@ async def move_email_to_folder(uid_key: str, target_folder: str) -> dict[str, An
     ok, msg = await asyncio.to_thread(_move_folder_imap, acc_dict, src_folder, uid, target)
     if ok:
         with get_db() as conn:
-            conn.execute("UPDATE email_cache SET folder = ?, is_read = 1 WHERE uid_key = ?", (target, uid_key))
+            conn.execute(
+                "UPDATE email_cache SET folder = ?, is_read = 1, recommended_folder = NULL WHERE uid_key = ?",
+                (target, uid_key),
+            )
     return {"ok": ok, "message": msg, "folder": target}
 
 
-def get_cached_emails(important_only: bool = True, limit: int = 40) -> list[dict[str, Any]]:
+def get_cached_emails(important_only: bool = True, limit: int = 40) -> dict[str, Any]:
     with get_db() as conn:
         if important_only:
             rows = conn.execute(
@@ -374,4 +363,10 @@ def get_cached_emails(important_only: bool = True, limit: int = 40) -> list[dict
                 "SELECT * FROM email_cache ORDER BY date DESC, fetched_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [dict(r) for r in rows]
+        counts = conn.execute(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(is_important), 0) AS important FROM email_cache"
+        ).fetchone()
+        emails = [dict(row) for row in rows]
+        for message in emails:
+            message.pop("classification_context", None)
+        return {"emails": emails, "counts": dict(counts)}

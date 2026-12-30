@@ -28,14 +28,7 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 
-const COURSE_PALETTE = [
-  { color: '#818cf8', bg: 'rgba(129, 140, 248, 0.12)' },
-  { color: '#34d399', bg: 'rgba(52, 211, 153, 0.12)' },
-  { color: '#f472b6', bg: 'rgba(244, 114, 182, 0.12)' },
-  { color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.12)' },
-  { color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.12)' },
-  { color: '#a78bfa', bg: 'rgba(167, 139, 250, 0.12)' },
-];
+const COURSE_PALETTE = ['#a5b4fc', '#6ee7c6', '#7dd3fc', '#fcd48b', '#c4b5fd', '#8cdbdd'];
 
 function renderInlineMd(text) {
   const parts = String(text || '').split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -106,8 +99,7 @@ function formatCourseDayDate(dateStr) {
 
 function courseStyle(dateStr) {
   const offset = Math.max(0, courseDayOffset(dateStr));
-  const p = COURSE_PALETTE[offset % COURSE_PALETTE.length];
-  return { '--course-color': p.color, '--course-bg': p.bg };
+  return { '--course-color': COURSE_PALETTE[offset % COURSE_PALETTE.length] };
 }
 
 function formatShortTime(isoStr) {
@@ -301,6 +293,24 @@ export default function App() {
   const [emails, setEmails] = useState([]);
   const [emailFolders, setEmailFolders] = useState({});
   const [importantOnly, setImportantOnly] = useState(true);
+  const [emailCounts, setEmailCounts] = useState({ important: 0, total: 0 });
+  const emailRequest = useRef(0);
+  const emailFilter = useRef(true);
+  const refreshEmails = useCallback(async () => {
+    const request = ++emailRequest.current;
+    const result = await api.getEmails(emailFilter.current);
+    if (request !== emailRequest.current) return;
+    setEmails(result.emails || []);
+    setEmailCounts(result.counts);
+  }, []);
+
+  const showEmails = (important) => {
+    emailFilter.current = important;
+    setImportantOnly(important);
+    setEmails([]);
+    refreshEmails().catch((err) => setEmailSyncErrors([err.message]));
+  };
+
   const [syncingEmails, setSyncingEmails] = useState(false);
   const [emailSyncErrors, setEmailSyncErrors] = useState([]);
   const [emailActionBusy, setEmailActionBusy] = useState(null);
@@ -333,6 +343,7 @@ export default function App() {
       if (!res.ok) {
         setEmailSyncErrors([res.message || 'Failed to move email']);
       } else {
+        setSelectedEmail((prev) => prev?.uid_key === em.uid_key ? null : prev);
         setEmails((prev) =>
           prev.map((item) =>
             item.uid_key === em.uid_key ? { ...item, folder: targetFolder, is_read: 1 } : item
@@ -427,20 +438,20 @@ export default function App() {
         api.getAiStatus(),
         api.getTodos(),
         api.getCalendar(),
-        api.getEmails(importantOnly),
+        refreshEmails(),
         api.getXuetangOverview(),
         api.getTodayCourses(),
       ]);
       if (ai.status === 'fulfilled') setAiStatus(ai.value);
       if (td.status === 'fulfilled') setTodos(td.value.todos || []);
       if (cal.status === 'fulfilled') setEvents(cal.value.events || []);
-      if (em.status === 'fulfilled') setEmails(em.value.emails || []);
+      if (em.status === 'rejected') setEmailSyncErrors([em.reason.message]);
       if (xt.status === 'fulfilled') setXuetang(xt.value);
       if (cs.status === 'fulfilled') setCourses(cs.value);
     } catch (e) {
       console.error(e);
     }
-  }, [importantOnly]);
+  }, [refreshEmails]);
 
   useEffect(() => {
     loadAll();
@@ -474,12 +485,11 @@ export default function App() {
   }, [loadAll]);
 
   useEffect(() => {
-    api.getEmails(importantOnly).then((r) => setEmails(r.emails || [])).catch(() => {});
     api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
     api.getEmailAccounts().then((r) => setAccounts(r.accounts || [])).catch(() => {});
-  }, [importantOnly]);
+  }, []);
 
-  const handleSyncEmails = async (nextImportantOnly = importantOnly) => {
+  const handleSyncEmails = async () => {
     setSyncingEmails(true);
     setEmailSyncErrors([]);
     try {
@@ -487,8 +497,7 @@ export default function App() {
       if (syncRes.errors?.length) {
         setEmailSyncErrors(syncRes.errors);
       }
-      const res = await api.getEmails(nextImportantOnly);
-      setEmails(res.emails || []);
+      await refreshEmails();
       api.getEmailFolders().then((f) => setEmailFolders(f.folders || {})).catch(() => {});
     } catch (err) {
       setEmailSyncErrors([err.message]);
@@ -1372,31 +1381,25 @@ export default function App() {
         <section className="card">
           <div className="card-header">
             <div className="card-title">
-              <Mail size={17} /> Important Email
+              <Mail size={17} /> Email
             </div>
             <div className="tabs">
               <button
                 className={`tab ${importantOnly ? 'active' : ''}`}
-                onClick={() => {
-                  setImportantOnly(true);
-                  handleSyncEmails(true);
-                }}
+                onClick={() => showEmails(true)}
               >
-                Important
+                Important ({emailCounts.important})
               </button>
               <button
                 className={`tab ${!importantOnly ? 'active' : ''}`}
-                onClick={() => {
-                  setImportantOnly(false);
-                  handleSyncEmails(false);
-                }}
+                onClick={() => showEmails(false)}
               >
-                All
+                All ({emailCounts.total})
               </button>
               <button
                 className="btn"
                 style={{ padding: '4px 9px', fontSize: '0.75rem' }}
-                onClick={() => handleSyncEmails(importantOnly)}
+                onClick={handleSyncEmails}
                 disabled={syncingEmails}
                 title="Sync IMAP"
               >
@@ -1411,6 +1414,14 @@ export default function App() {
                 {emailSyncErrors.map((err, i) => (
                   <div key={i}>{err}</div>
                 ))}
+              </div>
+            )}
+            {emailCounts.total > 0 && (
+              <div className="item-meta">
+                {emailCounts.important === emailCounts.total
+                  ? 'Every cached email is marked important.'
+                  : 'Important highlights personal requests, deadlines, security alerts and bills.'}
+                {emails.length < (importantOnly ? emailCounts.important : emailCounts.total) && ' Showing the latest 40.'}
               </div>
             )}
             {emails.length ? (
@@ -1433,7 +1444,8 @@ export default function App() {
                         </span>
                       )}
                       <span className="badge">{em.folder || 'INBOX'}</span>
-                      <span className="badge warn">{em.category || 'mail'}</span>
+                      <span className="badge warn">{em.is_important ? 'Important' : 'Routine'} · {em.category || 'mail'}</span>
+                      <span>{em.classifier || 'Legacy'}</span>
                       <span>{em.sender}</span>
                     </div>
                     {em.summary && <div className="item-meta">{em.summary}</div>}
@@ -1461,7 +1473,7 @@ export default function App() {
                           disabled={emailActionBusy === em.uid_key}
                           onClick={() => handleMoveEmail(em, em.recommended_folder)}
                         >
-                          Move → {em.recommended_folder}
+                          Suggested move → {em.recommended_folder}
                         </button>
                       )}
                       <select
@@ -1485,7 +1497,7 @@ export default function App() {
               ))
             ) : (
               <div className="empty">
-                No emails yet. Click Settings to add an IMAP account, then tap Sync.
+                {importantOnly && emailCounts.total ? 'No important messages. Tap All to see the rest.' : 'Add an IMAP account in Settings, then tap Sync.'}
               </div>
             )}
           </div>
@@ -1698,121 +1710,56 @@ export default function App() {
                   return <div className="empty">No courses scheduled.</div>;
                 }
                 return groups.map((g) => {
-                  const dayStyle = courseStyle(g.date);
                   const isOpen = Boolean(expandedSkippedDays[g.date]);
+                  const day = formatCourseDayDate(g.date);
+                  const classes = isOpen ? [...g.going, ...g.skipped] : g.going;
                   return (
-                    <div key={g.date} style={{ ...dayStyle, display: 'flex', flexDirection: 'column', marginTop: 4 }}>
-                      {/* Folder Tab sticking out top-left */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <div
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            padding: '4px 12px',
-                            background: 'var(--course-bg)',
-                            border: '1px solid var(--course-color)',
-                            borderBottom: 'none',
-                            borderRadius: '10px 10px 0 0',
-                            fontSize: '0.78rem',
-                            fontWeight: 700,
-                            color: 'var(--course-color)',
-                          }}
-                        >
-                          <span>{formatCourseDayDate(g.date)}</span>
-                          {g.skipped.length > 0 && (
-                            <button
-                              className="btn-icon"
-                              style={{ width: 'auto', height: 18, padding: '0 4px', fontSize: '0.74rem', gap: 2, color: 'var(--course-color)' }}
-                              onClick={() =>
-                                setExpandedSkippedDays((prev) => ({ ...prev, [g.date]: !prev[g.date] }))
-                              }
-                              title="Show/hide skipped classes"
-                            >
-                              <span>{isOpen ? '▴' : '▾'}</span>
-                              <span>{g.skipped.length}</span>
-                            </button>
-                          )}
-                        </div>
+                    <div className="course-folder" key={g.date} style={courseStyle(g.date)}>
+                      <div className="course-label">
+                        {day}
+                        {g.skipped.length > 0 && (
+                          <button
+                            className="btn-icon"
+                            aria-expanded={isOpen}
+                            aria-label={`${isOpen ? 'Hide' : 'Show'} skipped classes for ${day}`}
+                            onClick={() => setExpandedSkippedDays((prev) => ({ ...prev, [g.date]: !isOpen }))}
+                            title="Show/hide skipped classes"
+                          >
+                            {isOpen ? '▴' : '▾'} {g.skipped.length}
+                          </button>
+                        )}
                       </div>
-
-                      {/* Folder Body */}
-                      <div
-                        style={{
-                          border: '1px solid var(--course-color)',
-                          background: 'var(--course-bg)',
-                          borderRadius: '0 14px 14px 14px',
-                          padding: '8px 10px',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 6,
-                        }}
-                      >
-
-                      {g.going.map((c, idx) => {
-                        const exam = isExamCourse(c);
-                        return (
-                          <div
-                            className="course-item"
-                            style={{
-                              borderLeftColor: exam ? '#ef4444' : 'var(--course-color)',
-                              background: exam ? 'rgba(239, 68, 68, 0.14)' : 'rgba(15, 23, 42, 0.45)',
-                              padding: '8px 10px',
-                            }}
-                            key={c.course_key || idx}
-                          >
-                            <div className="course-time" style={exam ? { color: '#fca5a5' } : undefined}>
-                              {c.start_time}
-                              {c.end_time ? ` - ${c.end_time}` : ''}
-                            </div>
-                            <div className="item-main">
-                              <div className="item-title">{c.course}</div>
-                              <div className="item-meta">
-                                {c.room && <span>@ {c.room}</span>}
-                                {exam ? (
-                                  <span className="badge" style={{ background: 'rgba(239,68,68,0.25)', color: '#fca5a5' }}>
-                                    {c.status || '考试'}
-                                  </span>
-                                ) : (
-                                  c.status && <span className="badge">{c.status}</span>
-                                )}
+                      <div className="course-list">
+                        {classes.map((c, idx) => {
+                          const exam = isExamCourse(c);
+                          return (
+                            <div
+                              className={`course-item${c.skipped ? ' skipped' : ''}`}
+                              key={c.course_key || idx}
+                            >
+                              <div className="course-time">
+                                {c.start_time}
+                                {c.end_time && <span>{c.end_time}</span>}
                               </div>
+                              <div className="item-main">
+                                <div className="item-title">{c.course}</div>
+                                <div className="item-meta">
+                                  {c.room && <span>@ {c.room}</span>}
+                                  {!c.skipped && (exam || c.status) && (
+                                    <span className={exam ? 'badge warn' : 'badge'}>{c.status || '考试'}</span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                className="btn-icon"
+                                onClick={() => toggleSkipCourse(c)}
+                                title={c.skipped ? 'Restore class' : 'Hide class'}
+                              >
+                                {c.skipped ? <Eye size={15} /> : <EyeOff size={15} />}
+                              </button>
                             </div>
-                            <button
-                              className="btn-icon"
-                              onClick={() => toggleSkipCourse(c)}
-                              title="Hide class"
-                            >
-                              <EyeOff size={15} />
-                            </button>
-                          </div>
-                        );
-                      })}
-
-                      {isOpen &&
-                        g.skipped.map((c, idx) => (
-                          <div
-                            className="course-item skipped"
-                            style={{ padding: '7px 10px' }}
-                            key={c.course_key || `skip-${idx}`}
-                          >
-                            <div className="course-time">
-                              {c.start_time}
-                              {c.end_time ? ` - ${c.end_time}` : ''}
-                            </div>
-                            <div className="item-main">
-                              <div className="item-title">{c.course}</div>
-                              <div className="item-meta">{c.room && <span>@ {c.room}</span>}</div>
-                            </div>
-                            <button
-                              className="btn-icon"
-                              onClick={() => toggleSkipCourse(c)}
-                              title="Restore class"
-                            >
-                              <Eye size={15} />
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   );
@@ -1957,22 +1904,22 @@ export default function App() {
             </div>
             {selectedEmail.summary && (
               <div className="item-meta" style={{ marginBottom: 8 }}>
-                <strong>AI Summary:</strong> {selectedEmail.summary}
+                <strong>Summary</strong> {selectedEmail.summary}
               </div>
             )}
             <div className="reply-box">{selectedEmail.snippet || 'No message body cached.'}</div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
               {selectedEmail.recommended_folder &&
+                selectedEmail.recommended_folder !== selectedEmail.folder &&
                 (emailFolders[selectedEmail.account_email] || []).includes(selectedEmail.recommended_folder) && (
                 <button
                   className="btn btn-primary"
                   disabled={emailActionBusy === selectedEmail.uid_key}
                   onClick={async () => {
                     await handleMoveEmail(selectedEmail, selectedEmail.recommended_folder);
-                    setSelectedEmail((prev) => prev ? { ...prev, folder: selectedEmail.recommended_folder, is_read: 1 } : null);
                   }}
                 >
-                  Move → {selectedEmail.recommended_folder}
+                  Suggested move → {selectedEmail.recommended_folder}
                 </button>
               )}
               <select
@@ -1983,7 +1930,6 @@ export default function App() {
                   const target = e.target.value;
                   if (!target) return;
                   await handleMoveEmail(selectedEmail, target);
-                  setSelectedEmail((prev) => prev ? { ...prev, folder: target, is_read: 1 } : null);
                 }}
               >
                 <option value="">Move to folder...</option>

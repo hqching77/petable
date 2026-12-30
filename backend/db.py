@@ -108,6 +108,8 @@ def init_db() -> None:
         for col_sql in (
             "ALTER TABLE email_cache ADD COLUMN folder TEXT NOT NULL DEFAULT 'INBOX'",
             "ALTER TABLE email_cache ADD COLUMN recommended_folder TEXT",
+            "ALTER TABLE email_cache ADD COLUMN classifier TEXT",
+            "ALTER TABLE email_cache ADD COLUMN classification_context TEXT",
             "ALTER TABLE email_cache ADD COLUMN is_read INTEGER NOT NULL DEFAULT 0",
         ):
             try:

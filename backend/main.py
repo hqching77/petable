@@ -435,7 +435,7 @@ async def test_saved_email_account(account_id: int):
 
 @app.get("/api/emails")
 def list_emails(important_only: bool = True):
-    return {"emails": get_cached_emails(important_only=important_only)}
+    return get_cached_emails(important_only=important_only)
 
 
 @app.get("/api/emails/folders")
