@@ -3,7 +3,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
@@ -19,6 +19,7 @@ from services.ai_status_service import get_ai_status, update_remote_ai_status  #
 from services.email_service import (  # noqa: E402
     get_all_email_folders,
     get_cached_emails,
+    get_email_advice,
     get_email_preview,
     mark_email_read,
     move_email_to_folder,
@@ -128,8 +129,25 @@ class AiReplyRequest(BaseModel):
     text: str
 
 
+class EmailAdvice(BaseModel):
+    uid_key: str
+    folders: list[str]
+    category: str
+    summary: str
+    next_step: str | None
+    recommended_folder: str | None
+    todo_id: int | None
+    classifier: str
+
+
 class EmailMoveRequest(BaseModel):
     target_folder: str
+    approved: Literal[True]
+
+
+class EmailTodoApproval(BaseModel):
+    title: str
+    approved: Literal[True]
 
 
 # --- Health ---
@@ -483,6 +501,43 @@ async def trigger_email_sync(inbox_only: bool = False):
 @app.get("/api/emails/preview/{uid_key:path}")
 async def preview_email(uid_key: str):
     return await get_email_preview(uid_key)
+
+
+@app.post("/api/emails/advice/{uid_key:path}", response_model=EmailAdvice)
+async def email_advice(uid_key: str):
+    result = await get_email_advice(uid_key)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Message no longer in Inbox")
+    return result
+
+
+@app.post("/api/emails/todo/{uid_key:path}")
+def approve_email_todo(uid_key: str, body: EmailTodoApproval):
+    # Serialize approvals so a double tap cannot create a second task.
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT m.next_step, m.category, m.approved_todo_id FROM email_cache m
+               JOIN email_accounts a ON a.email = m.account_email
+               WHERE m.uid_key = ? AND m.folder = 'INBOX' AND a.enabled = 1""",
+            (uid_key,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Message no longer in Inbox")
+        todo_id = row["approved_todo_id"]
+        if todo_id is None:
+            if row["category"] == "ad" or not row["next_step"] or row["next_step"] != body.title:
+                raise HTTPException(status_code=409, detail="Suggestion changed. Reopen the message.")
+            todo_id = conn.execute(
+                """INSERT INTO todos(title, source, sort_order)
+                   SELECT ?, 'email', COALESCE(MAX(sort_order), 0) + 1 FROM todos""",
+                (body.title,),
+            ).lastrowid
+            conn.execute("UPDATE email_cache SET approved_todo_id = ? WHERE uid_key = ?", (todo_id, uid_key))
+        todo = conn.execute("SELECT * FROM todos WHERE id = ?", (todo_id,)).fetchone()
+        if not todo:
+            raise HTTPException(status_code=409, detail="This Todo has already been removed.")
+        return {"todo": dict(todo)}
 
 
 @app.post("/api/emails/read/{uid_key:path}")

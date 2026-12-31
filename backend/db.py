@@ -107,6 +107,8 @@ def init_db() -> None:
         # Safe migrations for existing databases
         for col_sql in (
             "ALTER TABLE email_cache ADD COLUMN folder TEXT NOT NULL DEFAULT 'INBOX'",
+            "ALTER TABLE email_cache ADD COLUMN next_step TEXT",
+            "ALTER TABLE email_cache ADD COLUMN approved_todo_id INTEGER",
             "ALTER TABLE email_cache ADD COLUMN recommended_folder TEXT",
             "ALTER TABLE email_cache ADD COLUMN classifier TEXT",
             "ALTER TABLE email_cache ADD COLUMN classification_context TEXT",

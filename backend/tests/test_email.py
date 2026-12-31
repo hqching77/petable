@@ -171,6 +171,38 @@ class MailTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {"GEMINI_API_KEY": "", "OPENAI_API_KEY": ""}))
 
+    async def test_ad_can_only_suggest_exact_user_folder(self):
+        for other in (["Trash", "Deleted", "[Gmail]/Trash", "To delete"], []):
+            ad = await llm.classify_email("", "Special discount", "Unsubscribe", other)
+            self.assertEqual(ad["category"], "ad")
+            self.assertIsNone(ad["recommended_folder"])
+            self.assertIsNone(ad["next_step"])
+        folders = ["Ryt", "Trash", "To be delete", "Finance"]
+        ad = await llm.classify_email("", "Flash sale", "Unsubscribe", folders)
+        self.assertEqual(ad["recommended_folder"], "To be delete")
+        notice = await llm.classify_email("", "Protect yourself from scams", "Unsubscribe", folders)
+        self.assertEqual(notice["category"], "security")
+        self.assertNotEqual(notice["recommended_folder"], "To be delete")
+        self.assertTrue(notice["next_step"])
+        mail = MagicMock()
+        mail.list.return_value = ("OK", [b'() "/" "Ryt"', b'() "/" "Finance"', b'() "/" "To be delete"'])
+        self.assertEqual(email_service._listed_folders(mail), ["Finance", "To be delete"])
+
+    async def test_structured_mail_choices(self):
+        response = {"is_important": True, "category": "academic", "summary": "Reply by Friday.",
+                    "next_step": "Confirm the appointment", "recommended_folder": "Ryt", "_provider": "OpenAI"}
+        with patch.object(llm, "_call_llm", return_value=response) as classify:
+            verdict = await llm.classify_email("", "Meeting", "", ["School", "Ryt", "To be delete", "Trash"])
+            schema = classify.call_args.kwargs["schema"]
+            self.assertEqual(schema["properties"]["recommended_folder"]["enum"], ["School", None])
+            self.assertFalse(schema["additionalProperties"])
+            self.assertIsNone(verdict["recommended_folder"])
+            self.assertEqual(verdict["next_step"], "Confirm the appointment")
+            response.update(category="ad", recommended_folder="School")
+            ad = await llm.classify_email("", "Sale", "", ["School", "To be delete"])
+            self.assertEqual(ad["recommended_folder"], "To be delete")
+            self.assertIsNone(ad["next_step"])
+
     async def test_rules(self):
         folders = ["INBOX", "School", "Newsletters", "Trash"]
         course = await llm.classify_email("", "Assignment deadline", "", folders)
@@ -188,7 +220,7 @@ class MailTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_fallback_and_folder_validation(self):
         os.environ.update(GEMINI_API_KEY="test", OPENAI_API_KEY="test")
         reply = httpx.Response(200, request=httpx.Request("POST", "https://example.invalid"),
-                               json={"choices": [{"message": {"content": '{"is_important":false,"recommended_folder":"Trash"}'}}]})
+                               json={"choices": [{"message": {"content": '{"is_important":false,"category":"other","summary":"Test update","next_step":null,"recommended_folder":"Trash"}'}}]})
         with patch.object(httpx.AsyncClient, "post", new_callable=AsyncMock) as post:
             post.side_effect = [httpx.ConnectTimeout("offline"), reply, reply]
             failed = set()
@@ -220,11 +252,16 @@ class MailTests(unittest.IsolatedAsyncioTestCase):
             important = email_service.get_cached_emails(True)
             self.assertEqual(important["counts"], {"total": 3, "important": 1})
             self.assertEqual(len(important["emails"]), 1)
-            self.assertEqual(important["emails"][0]["recommended_folder"], "Finance")
+            self.assertNotIn("recommended_folder", important["emails"][0])
+            with patch.object(email_service, "_list_account_folders", return_value=["Finance"]):
+                advice = await email_service.get_email_advice(important["emails"][0]["uid_key"])
+                self.assertEqual(advice["recommended_folder"], "Finance")
             self.assertEqual(len(email_service.get_cached_emails(False)["emails"]), 3)
             folders.remove("Finance")
             await email_service.sync_emails()
-            self.assertIsNone(email_service.get_cached_emails(True)["emails"][0]["recommended_folder"])
+            with patch.object(email_service, "_list_account_folders", return_value=[]):
+                advice = await email_service.get_email_advice(important["emails"][0]["uid_key"])
+                self.assertIsNone(advice["recommended_folder"])
             move.assert_not_called()
             with db.get_db() as conn:
                 conn.execute("UPDATE email_cache SET is_read=1 WHERE uid_key=?", (items[1]["uid_key"],))

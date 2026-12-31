@@ -62,6 +62,11 @@ export const api = {
   // Emails
   getEmails: (importantOnly = false) =>
     request(`/api/emails?important_only=${importantOnly ? 'true' : 'false'}`),
+  getEmailAdvice: (key) => request('/api/emails/advice/' + encodeURIComponent(key), { method: 'POST' }),
+  approveEmailTodo: (key, title) => request('/api/emails/todo/' + encodeURIComponent(key), {
+    method: 'POST',
+    body: JSON.stringify({ approved: true, title }),
+  }),
   getEmailPreview: (key) => request('/api/emails/preview/' + encodeURIComponent(key)),
   getEmailFolders: (email) => request('/api/emails/folders?account_email=' + encodeURIComponent(email)),
   syncEmails: (inboxOnly = false) => request(inboxOnly ? '/api/emails/sync?inbox_only=true' : '/api/emails/sync', { method: 'POST' }),
@@ -70,7 +75,7 @@ export const api = {
   moveEmailFolder: (uidKey, target_folder) =>
     request(`/api/emails/move/${encodeURIComponent(uidKey)}`, {
       method: 'POST',
-      body: JSON.stringify({ target_folder }),
+      body: JSON.stringify({ target_folder, approved: true }),
     }),
   getEmailAccounts: () => request('/api/email/accounts'),
   addEmailAccount: (data) =>

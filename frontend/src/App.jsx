@@ -313,7 +313,8 @@ export default function App() {
 
   const [emails, setEmails] = useState([]);
   const [inboxReady, setInboxReady] = useState(false);
-  const [emailFolders, setEmailFolders] = useState(null);
+  const [advice, setAdvice] = useState(null);
+  const [moveTarget, setMoveTarget] = useState('');
   const [importantOnly, setImportantOnly] = useState(false);
   const [emailCounts, setEmailCounts] = useState({ important: 0, total: 0 });
   const emailRequest = useRef(0);
@@ -363,7 +364,7 @@ export default function App() {
     try {
       const res = await api.moveEmailFolder(em.uid_key, targetFolder);
       if (!res.ok) {
-        setEmailFolders({});
+        setAdvice({ error: 'Reopen the message to refresh its folders.' });
         setEmailSyncErrors([res.message || 'Failed to move email']);
       } else {
         setSelectedEmailKey(null);
@@ -399,10 +400,24 @@ export default function App() {
   const [emailPreview, setEmailPreview] = useState(null);
   const selectedEmail = emails.find((item) => item.uid_key === selectedEmailKey);
   const selectedAccount = selectedEmail?.account_email;
-  const destinations = emailFolders?.[selectedAccount] || [];
-  const suggestedFolder = destinations.includes(selectedEmail?.recommended_folder)
-    ? selectedEmail.recommended_folder
-    : null;
+  const destinations = advice?.uid_key === selectedEmailKey ? advice.folders : [];
+  const suggestedFolder = destinations.includes(advice?.recommended_folder) ? advice.recommended_folder : '';
+  const moveFolder = moveTarget || suggestedFolder;
+
+  const approveEmailStep = async () => {
+    if (!advice?.next_step || advice.todo_id || emailActionBusy) return;
+    const key = selectedEmailKey;
+    setEmailActionBusy(key);
+    try {
+      const { todo } = await api.approveEmailTodo(key, advice.next_step);
+      setTodos((prev) => prev.some((entry) => entry.id === todo.id) ? prev : [...prev, todo]);
+      setAdvice((prev) => prev?.uid_key === key ? { ...prev, todo_id: todo.id } : prev);
+    } catch (err) {
+      setEmailSyncErrors(['Could not add the Todo. Reopen this message and try again.']);
+    } finally {
+      setEmailActionBusy(null);
+    }
+  };
 
   useEffect(() => {
     if (!selectedAccount) return;
@@ -414,12 +429,14 @@ export default function App() {
       .catch(() => {
         if (current) setEmailPreview({ error: 'Could not load the latest preview.' });
       });
-    api.getEmailFolders(selectedAccount)
+    api.getEmailAdvice(selectedEmailKey)
       .then((result) => {
-        if (current) setEmailFolders(result.folders || {});
+        if (current && result.uid_key === selectedEmailKey && Array.isArray(result.folders)) {
+          setAdvice(result);
+        }
       })
       .catch(() => {
-        if (current) setEmailFolders({});
+        if (current) setAdvice({ error: 'Could not verify folders or load suggestions.' });
       });
     return () => { current = false; };
   }, [selectedAccount, selectedEmailKey]);
@@ -1467,7 +1484,9 @@ export default function App() {
                 className={`mail-preview${em.is_read ? '' : ' unread'}`}
                 key={em.uid_key}
                 onClick={() => {
-                  setEmailFolders(null);
+                  setAdvice(null);
+                  setEmailSyncErrors([]);
+                  setMoveTarget('');
                   setSelectedEmailKey(em.uid_key);
                   setEmailPreview(null);
                 }}
@@ -1874,6 +1893,31 @@ export default function App() {
                 <X size={18} />
               </button>
             </div>
+            {!advice ? (
+              <div className="mail-attribution">Checking folders and preparing suggestions…</div>
+            ) : advice.error ? (
+              <div role="alert" className="error-box">{advice.error}</div>
+            ) : advice.category !== 'ad' && (
+              <div className="mail-advice">
+                <strong>Digest{advice.classifier === 'Rules' ? ' · Local' : ''}</strong>
+                <div>{advice.summary}</div>
+                <strong>Next step</strong>
+                {advice.next_step ? (
+                  <>
+                    <div>{advice.next_step}</div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={Boolean(advice.todo_id) || Boolean(emailActionBusy)}
+                      onClick={approveEmailStep}
+                    >
+                      {advice.todo_id ? 'Added to Todo' : 'Approve & add to Todo'}
+                    </button>
+                  </>
+                ) : <div>No action needed.</div>}
+                {!suggestedFolder && <div className="mail-attribution">Suggested filing: keep in Inbox.</div>}
+              </div>
+            )}
             <div className="mail-body" aria-live="polite">
               {!emailPreview ? (
                 'Loading preview…'
@@ -1892,6 +1936,7 @@ export default function App() {
                 </>
               )}
             </div>
+            {emailPreview?.cached && <div className="mail-attribution">Saved preview</div>}
             {emailPreview?.error && <div className="error-box">{emailPreview.error}</div>}
             {emailSyncErrors.map((error, index) => <div key={index} className="error-box">{error}</div>)}
             <div className="mail-actions">
@@ -1904,30 +1949,34 @@ export default function App() {
                   Mark read
                 </button>
               )}
-              {!emailFolders ? (
-                <span>Checking folders…</span>
-              ) : destinations.length ? (
+              {destinations.length > 0 && (
                 <>
-                  {suggestedFolder && (
-                    <button
-                      className="btn btn-primary"
-                      disabled={emailActionBusy === selectedEmail.uid_key}
-                      onClick={() => handleMoveEmail(selectedEmail, suggestedFolder)}
-                    >
-                      Move to {suggestedFolder}
-                    </button>
-                  )}
                   <select
                     aria-label="Move to folder"
-                    value=""
-                    disabled={emailActionBusy === selectedEmail.uid_key}
-                    onChange={(e) => handleMoveEmail(selectedEmail, e.target.value)}
+                    value={moveFolder}
+                    disabled={Boolean(emailActionBusy)}
+                    onChange={(e) => setMoveTarget(e.target.value)}
                   >
-                    <option value="">Move to…</option>
-                    {destinations.map((folder) => <option key={folder} value={folder}>{folder}</option>)}
+                    <option value="" disabled>Choose folder…</option>
+                    {destinations.map((folder) => (
+                      <option key={folder} value={folder}>
+                        {folder}{folder === suggestedFolder ? ' (suggested)' : ''}
+                      </option>
+                    ))}
                   </select>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={!destinations.includes(moveFolder) || Boolean(emailActionBusy)}
+                    onClick={() => handleMoveEmail(selectedEmail, moveFolder)}
+                  >
+                    Move
+                  </button>
                 </>
-              ) : null}
+              )}
+              {advice?.category === 'ad' && !suggestedFolder && (
+                <span>“To be delete” is unavailable for this account.</span>
+              )}
             </div>
           </div>
         </div>

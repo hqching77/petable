@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 from db import get_db
-from services.llm import classify_email
+from services.llm import classify_email, verified_recommendation
 
 
 def _decode_mime(value: str | None) -> str:
@@ -219,7 +219,8 @@ def _listed_folders(mail: imaplib.IMAP4_SSL) -> list[str]:
     for line in data:
         if isinstance(line, bytes):
             name = _parse_imap_list_line(line)
-            if name and name.casefold() != "inbox" and name not in folders:
+            # Exclude the unwanted Ryt label even when Gmail returns it in LIST.
+            if name and name.strip().casefold() not in {"inbox", "ryt"} and name not in folders:
                 folders.append(name)
     return folders
 
@@ -395,7 +396,7 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                 if row["recommended_folder"] not in folders:
                     conn.execute("UPDATE email_cache SET recommended_folder = NULL WHERE uid_key = ?", (row["uid_key"],))
 
-        context = json.dumps([sorted(folders), providers])
+        context = _advice_context(folders, providers)
         for item in raw_items:
             previous = cached.get(item["uid_key"])
             if previous:
@@ -417,23 +418,63 @@ async def sync_emails(limit_per_account: int = 15) -> dict[str, Any]:
                     """
                     INSERT INTO email_cache
                     (uid_key, account_email, sender, subject, date, snippet, is_important, summary,
-                     category, recommended_folder, is_read, classifier, classification_context)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     category, recommended_folder, is_read, classifier, classification_context, next_step)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(uid_key) DO UPDATE SET
                         is_important = excluded.is_important, summary = excluded.summary,
                         category = excluded.category, recommended_folder = excluded.recommended_folder,
-                        classifier = excluded.classifier, classification_context = excluded.classification_context
+                        classifier = excluded.classifier, classification_context = excluded.classification_context,
+                        next_step = excluded.next_step
                     WHERE email_cache.folder = 'INBOX'
                     """,
                     (item["uid_key"], item["account_email"], item["sender"], item["subject"],
                      item["date"], item["snippet"], int(verdict["is_important"]), verdict["summary"],
                      verdict["category"], verdict["recommended_folder"], item.get("is_read", 0),
-                     verdict["classifier"], context),
+                     verdict["classifier"], context, verdict["next_step"]),
                 )
             if previous is None:
                 new_count += 1
 
     return {"synced_new": new_count, "accounts_checked": len(accounts), "errors": errors}
+
+
+def _advice_context(folders: list[str], providers: list[str]) -> str:
+    return json.dumps(["advice-v1", sorted(folders), providers])
+
+
+async def get_email_advice(uid_key: str) -> dict[str, Any] | None:
+    """Produce data for the preview. This operation cannot move mail or create a Todo."""
+    with get_db() as conn:
+        row = conn.execute(
+            """SELECT m.*, a.imap_host, a.imap_port, a.username, a.password
+               FROM email_cache m JOIN email_accounts a ON a.email = m.account_email
+               WHERE m.uid_key = ? AND a.enabled = 1 AND m.folder = 'INBOX' COLLATE NOCASE""",
+            (uid_key,),
+        ).fetchone()
+    if not row:
+        return None
+    folders = await asyncio.to_thread(_list_account_folders, dict(row))
+    providers = [name for name in ("GEMINI", "OPENAI") if os.getenv(name + "_API_KEY", "").strip()]
+    context = _advice_context(folders, providers)
+    if row["classification_context"] == context and row["summary"] and row["category"]:
+        verdict = dict(row)
+    else:
+        verdict = await classify_email(row["sender"], row["subject"], _preview_text(row["snippet"] or ""), folders)
+        with get_db() as conn:
+            conn.execute(
+                """UPDATE email_cache SET summary = ?, next_step = ?, category = ?, recommended_folder = ?,
+                          classifier = ?, classification_context = ?, is_important = ?
+                   WHERE uid_key = ? AND folder = 'INBOX'""",
+                (verdict["summary"], verdict["next_step"], verdict["category"], verdict["recommended_folder"],
+                 verdict["classifier"], context, int(verdict["is_important"]), uid_key),
+            )
+    category = verdict["category"]
+    return {
+        "uid_key": uid_key, "folders": folders, "category": category,
+        "summary": verdict["summary"], "next_step": None if category == "ad" else verdict["next_step"],
+        "recommended_folder": verified_recommendation(category, verdict["recommended_folder"], folders),
+        "todo_id": row["approved_todo_id"], "classifier": verdict["classifier"],
+    }
 
 
 def _read_preview(account: dict[str, Any], uid: str) -> dict[str, Any]:
@@ -464,7 +505,10 @@ async def get_email_preview(uid_key: str) -> dict[str, Any]:
     try:
         preview = await asyncio.to_thread(_read_preview, dict(row), uid)
     except (OSError, imaplib.IMAP4.error, RuntimeError, ValueError):
-        return {"body": _preview_text(row["snippet"] or ""), "quoted": [], "error": "Could not load the latest preview."}
+        cached = _preview_text(row["snippet"] or "")
+        if cached:
+            return {"body": cached, "quoted": [], "cached": True}
+        return {"body": "", "quoted": [], "error": "Could not load the latest preview."}
     if preview["body"] or preview["quoted"]:
         with get_db() as conn:
             conn.execute("UPDATE email_cache SET snippet = ? WHERE uid_key = ?",
@@ -536,8 +580,8 @@ async def mark_email_read(uid_key: str) -> dict[str, Any]:
 
 async def move_email_to_folder(uid_key: str, target_folder: str) -> dict[str, Any]:
     target = target_folder
-    if not target or target.casefold() == "inbox":
-        return {"ok": False, "message": "Target folder is required"}
+    if not target or target.strip().casefold() in {"inbox", "ryt"}:
+        return {"ok": False, "message": "Choose an available destination."}
     with get_db() as conn:
         em = conn.execute("SELECT * FROM email_cache WHERE uid_key = ?", (uid_key,)).fetchone()
         if not em or em["folder"].upper() != "INBOX":
@@ -568,7 +612,7 @@ def get_cached_emails(important_only: bool = False, limit: int = 40) -> dict[str
     with get_db() as conn:
         rows = conn.execute(
             """SELECT m.uid_key, m.account_email, a.label AS account_label, m.sender, m.subject, m.date, m.snippet,
-                      m.is_important, m.is_read, m.folder, m.recommended_folder"""
+                      m.is_important, m.is_read, m.folder"""
             + inbox + " AND (? = 0 OR m.is_important = 1) ORDER BY COALESCE(julianday(m.date), julianday(m.fetched_at, 'utc')) DESC, m.uid_key DESC LIMIT ?",
             (int(important_only), limit),
         ).fetchall()

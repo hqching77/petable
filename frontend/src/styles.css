@@ -486,6 +486,32 @@ button:active {
   color: var(--muted);
 }
 
+.mail-advice {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  margin-bottom: 14px;
+}
+
+.mail-advice strong {
+  font-size: 0.76rem;
+  color: #8ecaff;
+}
+
+.mail-advice strong + div + strong {
+  margin-top: 5px;
+}
+
+.mail-advice .btn {
+  margin-top: 3px;
+}
+
+.mail-detail .mail-body {
+  max-height: 36dvh;
+}
+
 .mail-actions {
   display: flex;
   flex-wrap: wrap;
